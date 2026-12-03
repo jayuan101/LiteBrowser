@@ -193,6 +193,7 @@ function menu(d) {
     ['extensions', I.puzzle, 'Extensions', ''],
     d.store ? ['addext', I.plus, 'Add this extension to Lite', ''] : null,
     d.reader ? ['reader', I.book, 'Reader view', ''] : null,
+    d.external ? ['external', I.code, 'Open in Microsoft Edge', ''] : null,
     'sep',
     ['cookies', I.cookie, 'Auto-delete cookies', d.cookies ? 'On' : 'Off'],
     ['downloads', I.down, 'Downloads', 'Ctrl+J'],
