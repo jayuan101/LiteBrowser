@@ -451,7 +451,11 @@ class Tab:
         self.twitch_player = False
         self.links, self._links_pending = self._links_pending, 0
         self.blocked_hosts.clear()
-        self.request_hosts = set()
+        # Redirects share a navigation ID. Keep the previous document's hosts until
+        # this navigation finishes, so the cookie sweep cannot interrupt sign-in.
+        if args.NavigationId != self.nav_id:
+            self.request_hosts = {self.host} if self.host else set()
+        self.request_hosts.add(host)
         self.cosmetic = None
         self.nav_url = url
         self.nav_id = args.NavigationId

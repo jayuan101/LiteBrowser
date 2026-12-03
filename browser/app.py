@@ -21,6 +21,7 @@ from . import (
     updater,
 )
 from .blocker import Blocker
+from .compatibility import edge_url, open_in_edge
 from .downloads import Scanner as AntivirusScanner, fallback_path
 from .engine import Engine
 from .passwords import Passwords
@@ -665,7 +666,8 @@ class App:
             data = {'cookies': bool(self.settings.get('auto_delete_cookies', True)),
                     'reader': bool(tab and (tab.reader_source or (tab.host and not tab.builtin))),
                     'pinned': bool(tab and not tab.builtin and tab.pinned),
-                    'store': bool(tab and not tab.private and self._store_page(tab.url))}
+                    'store': bool(tab and not tab.private and self._store_page(tab.url)),
+                    'external': bool(tab and not tab.builtin and edge_url(tab.url))}
             self.popup.show('menu', data, anchor or self._anchor())
 
     def _menu(self, item: str):
@@ -692,6 +694,11 @@ class App:
             self.toggle_pin(tab)
         elif item == 'reader' and tab:
             tab.toggle_reader()
+        elif item == 'external' and tab and not tab.builtin:
+            try:
+                open_in_edge(tab.url, private=tab.private)
+            except (OSError, ValueError) as error:
+                WinForms.MessageBox.Show(str(error), self.name)
         elif item == 'cookies':
             self.settings.set('auto_delete_cookies',
                               not self.settings.get('auto_delete_cookies', True))
@@ -1562,7 +1569,6 @@ del "%~f0"\r''')
         core = self.chrome.CoreWebView2
         if core is None:
             return
-        open_hosts = self._open_hosts()
         try:
             task = core.CookieManager.GetCookiesAsync(None)
             for _ in range(100):  # up to ~2 s; pumping lets the COM result arrive on this STA thread
@@ -1571,7 +1577,7 @@ del "%~f0"\r''')
                 WinForms.Application.DoEvents()
                 time.sleep(0.02)
             if task.IsCompleted and not task.IsFaulted:
-                self._delete_cookies(task.Result, open_hosts)
+                self._delete_cookies(task.Result, self._open_hosts())
         except Exception:
             pass  # best effort: a failed final wipe just leaves the cookies for the next start
 
@@ -1582,7 +1588,6 @@ del "%~f0"\r''')
         core = self.chrome.CoreWebView2
         if core is None:
             return
-        open_hosts = self._open_hosts()
         try:
             task = core.CookieManager.GetCookiesAsync(None)
         except Exception:
@@ -1594,7 +1599,8 @@ del "%~f0"\r''')
                     break
                 time.sleep(0.1)
             if task.IsCompleted and not task.IsFaulted:
-                self.later(lambda: self._delete_cookies(task.Result, open_hosts))
+                self.later(lambda: self._delete_cookies(task.Result, self._open_hosts())
+                           if self.settings.get('auto_delete_cookies', True) else None)
         threading.Thread(target=worker, daemon=True).start()
 
     def _delete_cookies(self, cookies, open_hosts: set[str], everything: bool = False):

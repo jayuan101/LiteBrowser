@@ -45,6 +45,18 @@ pub fn allowed_url(value: &str) -> bool {
         .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some() && url.username().is_empty() && url.password().is_none())
 }
 
+/// Use a fresh Google sign-in in the full browser instead of transferring OAuth state.
+pub fn external_url(value: &str) -> Option<String> {
+    if !allowed_url(value) || value == "about:blank" {
+        return None;
+    }
+    let url = Url::parse(value).ok()?;
+    if url.host_str() == Some("accounts.google.com") {
+        return Some("https://accounts.google.com/".into());
+    }
+    Some(url.into())
+}
+
 /// The toolbar is bundled HTML, which WebView2 reports as a data: navigation. Allow
 /// that once, so nothing a toolbar page does can navigate it anywhere else.
 pub fn toolbar_navigation(url: &str, first_navigation: bool) -> bool {
@@ -144,6 +156,14 @@ mod tests {
         assert!(!toolbar_navigation("https://example.com/", true));
         assert!(!toolbar_navigation("about:blank", false));
     }
+    #[test]
+    fn external_browser_requires_web_url_and_drops_google_oauth_state() {
+        assert_eq!(external_url("https://accounts.google.com/o/oauth2/auth?state=secret").as_deref(), Some("https://accounts.google.com/"));
+        assert_eq!(external_url("https://mail.google.com/").as_deref(), Some("https://mail.google.com/"));
+        assert_eq!(external_url("file:///C:/secret"), None);
+        assert_eq!(external_url("https://user:password@example.com"), None);
+    }
+
     #[test]
     fn navigation_never_dispatches_scripts_or_credentials() {
         for url in ["javascript:alert(1)", "file:///C:/secret", "data:text/html,test", "https://user:password@example.com", "ms-settings://privacy"] {
