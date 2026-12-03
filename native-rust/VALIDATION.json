@@ -1,13 +1,11 @@
 {
-  "state": "windows-build-passed-local-installation-pending",
-  "sourceHead": "6f4d1aa6740514d1c5283e0a8ddbd438089a50af",
-  "runId": "42300877019",
-  "testsPassed": 6,
+  "state": "windows-build-passed-not-yet-installed",
+  "sourceHead": "6008aae33862e4b3033bf346c8bc75835085b924",
+  "runId": "47157569795",
+  "testsPassed": 8,
   "releaseBuild": "passed; exactly one app executable",
-  "importerChecks": "4 passed",
-  "updaterOfflineChecks": "4 passed",
-  "interactiveTested": false,
   "installedLocally": false,
+  "launchVerified": false,
   "originalAppModified": false,
   "featureParity": "Incomplete. See FEATURE-PARITY.md."
 }
