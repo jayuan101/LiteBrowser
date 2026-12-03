@@ -1,9 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use lite_browser_native::{address, allowed_url, toolbar_navigation, ClosedTabs, Page, SavedBrowser, MAX_TABS};
+use lite_browser_native::{address, allowed_url, external_url, toolbar_navigation, ClosedTabs, Page, SavedBrowser, MAX_TABS};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     path::PathBuf,
+    process::Command as ProcessCommand,
     time::{Duration, Instant},
 };
 use tao::{
@@ -189,6 +190,18 @@ impl Browser {
                             .map_err(|error| error.to_string())?;
                     }
                 }
+            }
+            "external" => {
+                let tab = self.tabs.iter().find(|tab| tab.id == self.active).ok_or("No active tab.")?;
+                let url = external_url(&tab.url).ok_or("Only HTTP or HTTPS pages can be opened in Edge.")?;
+                let executable = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
+                    .iter()
+                    .filter_map(|key| std::env::var_os(key))
+                    .map(|root| PathBuf::from(root).join(r"Microsoft\Edge\Application\msedge.exe"))
+                    .find(|path| path.is_file())
+                    .ok_or("Microsoft Edge was not found. Install Edge or open the site in Chrome.")?;
+                ProcessCommand::new(executable).arg(url).spawn().map_err(|error| error.to_string())?;
+                self.status = "Opened in Microsoft Edge. Sign in there if this site requires a full browser.".into();
             }
             "bookmark" => {
                 if let Some(tab) = self.tabs.iter().find(|tab| tab.id == self.active) {
