@@ -1,14 +1,15 @@
 {
   "repository": "jayuan101/LiteBrowser",
-  "sourceHead": "6f4d1aa6740514d1c5283e0a8ddbd438089a50af",
-  "runId": "42300877019",
-  "artifactId": "13544621106",
-  "sha256": "9f21c7e8d2d60df131303f3b4ea155a6a6cc03b52f1cf6c76022cee353d80b84",
-  "bytes": 581112,
+  "sourceHead": "6008aae33862e4b3033bf346c8bc75835085b924",
+  "runId": "47157569795",
+  "artifactId": "15752321150",
+  "sha256": "57da4cfccd39172966ef898e081aa3e05f601e0a5e90af02d02f52205dfa1316",
+  "bytes": 620940,
   "binaryNames": [
     "LiteBrowser-Rust.exe"
   ],
-  "runUrl": "https://github.com/jayuan101/LiteBrowser/actions/runs/42300877019",
-  "artifactUrl": "https://github.com/jayuan101/LiteBrowser/actions/runs/42300877019/artifacts/13544621106",
-  "expiresAt": "2026-12-06T22:00:14Z"
+  "runUrl": "https://github.com/jayuan101/LiteBrowser/actions/runs/47157569795",
+  "artifactUrl": "https://github.com/jayuan101/LiteBrowser/actions/runs/47157569795/artifacts/15752321150",
+  "expiresAt": "2027-01-02T17:04:37Z",
+  "pullRequest": 6
 }
