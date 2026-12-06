@@ -1,0 +1,22 @@
+name: Windows multi-tab comparison
+on:
+  push:
+    branches: [experiment/gecko-windows]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tabs: [1, 5, 10, 20]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pythonnet pywebview adblock psutil selenium
+      - run: python experiments/gecko/multitab.py ${{ matrix.tabs }}
