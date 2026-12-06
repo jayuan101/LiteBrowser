@@ -1,0 +1,29 @@
+name: Windows public website compatibility
+on:
+  push:
+    paths: ['.github/workflows/gecko-sites.yml']
+    branches: [experiment/gecko-windows]
+permissions:
+  contents: read
+jobs:
+  websites:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        site: ['https://www.twitch.tv/', 'https://www.youtube.com/', 'https://mail.google.com/', 'https://store.steampowered.com/', 'https://chatgpt.com/']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pythonnet pywebview adblock selenium
+      - run: python scratch/drive.py "${{ matrix.site }}" --wait 25 --step 20:report
+      - shell: python
+        run: |
+          from selenium import webdriver
+          with webdriver.Firefox() as browser:
+              browser.set_page_load_timeout(60)
+              browser.get("${{ matrix.site }}")
+              print("LANDING", browser.title, browser.current_url)
