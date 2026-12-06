@@ -36,11 +36,13 @@ if __name__ == "__main__":
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}/?tab="
-        steps = []
-        for n in range(1, count):
-            steps.extend(["--step", f"{3*n}:newtab", "--step", f"{3*n+1}:nav:{url}{n}"])
-        wait = 3*count+15
-        command = [sys.executable, "scratch/drive.py", url+"0", "--data", folder+"/profile", "--wait", str(wait+8), *steps, "--step", f"{wait}:report"]
+        wait = 45
+        bootstrap = ("import sys, runpy; sys.path.insert(0, '.'); from browser import app; "
+                     "original=app.App; urls=sys.argv.pop(1).split(','); "
+                     "app.App=lambda initial, **kw: original(urls, **kw); "
+                     "runpy.run_path('scratch/drive.py', run_name='__main__')")
+        urls = ",".join(url+str(n) for n in range(count))
+        command = [sys.executable, "-c", bootstrap, urls, "--data", folder+"/profile", "--wait", str(wait+15), "--step", f"{wait}:report"]
         with subprocess.Popen(command, cwd=ROOT) as lite:
             time.sleep(wait+3)
             print("MEASURE Lite", count, snapshot(lite.pid), "MiB private commit", flush=True)
