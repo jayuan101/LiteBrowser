@@ -88,6 +88,20 @@ Chromium engine already installed with Windows) with Brave-style Shields.
   WebView2 draws no toolbar buttons for extensions, so an extension's pop-up
   and options page open as a tab (Open / Options in Settings). An unpacked
   extension folder can be added too ("From a folder...").
+- **Extensions you already have in Chrome** (optional, off by default): turn on
+  "Use extensions installed in Chrome" in Settings > Extensions. Lite then lists
+  the extensions in every Chrome profile on this PC (Chrome, Chrome Beta and
+  Canary) and you pick them with Add, or Add all. Lite copies each one into its
+  own profile and leaves Chrome's files alone; a Web Store extension keeps its
+  store ID, so it is the same extension Chrome runs. Like every extension in
+  Lite, they run in all normal tabs and stay installed between starts, and once
+  a day Lite takes the newer version after Chrome has updated one. Themes,
+  Chrome apps, very old manifests and extensions that need a newer engine are
+  shown as "Not supported" with the reason; if WebView2 refuses to load one,
+  the note under the list says what it reported. Turning the setting off
+  switches the copied extensions off (each keeps its own on/off switch for
+  when you turn it back on) and Lite stops looking at Chrome. Settings and
+  sign-ins stored inside the extension in Chrome are not carried over.
 - **PAI, built in** (the robot button, or Ctrl+Shift+A): a side panel that chats with PAI, the
   personal assistant running on this PC (http://127.0.0.1:8010). "Summarize this page" and
   "Ask about this page" send the page's title, address, selected text and readable text with
@@ -172,7 +186,7 @@ and writes `dist\Lite\Lite.exe` plus `dist\Lite-windows-x64.zip`.
 | `browser/twitch.py` | Twitch's video ads, which are stitched into the stream |
 | `browser/instance.py` | One Lite per profile: later starts hand their links over |
 | `browser/engine.py` | The one WebView2 environment every WebView joins, with extensions switched on |
-| `browser/extensions.py` | Chrome Web Store extensions: download, signature check, unpack, updates |
+| `browser/extensions.py` | Chrome Web Store extensions: download, signature check, unpack, updates; finding and copying the ones installed in Chrome |
 | `browser/pai.py`, `browser/pai_panel.py` | PAI in a side panel: talking to PAI's API, and the panel (`ui/pai.html`) |
 | `browser/updater.py` | GitHub release update check |
 | `browser/pages.py` | Built-in new tab, reader, find bar, library and warning pages |
