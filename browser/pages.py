@@ -301,20 +301,66 @@ small.ver{color:#6c727d}
 """
 
 
+def _ext_source(e: dict) -> str:
+    """Where an installed extension came from, under its name on the settings page."""
+    if e.get('source') == 'store':
+        return 'From the Chrome Web Store'
+    if e.get('source') == 'chrome':
+        return f'Copied from {escape(e["from"])}' if e.get('from') else 'Copied from Chrome'
+    return 'From a folder'
+
+
+def _chrome_section(on: bool, found: list[dict] | None) -> str:
+    """The opt-in switch for Chrome's extensions and, when on, what Chrome has: Add each, or Add all."""
+    html = ('<div class=set><div class=txt><div>Use extensions installed in Chrome</div>'
+            '<small>Lite lists the extensions in your Chrome profiles on this PC and copies the ones you add '
+            '(Chrome itself is not changed). They run in every normal Lite tab, keep their settings between '
+            'starts, and pick up the newer version once Chrome updates them. Off: Lite does not look at Chrome, '
+            'and ones added from it are switched off.</small></div>'
+            f'<button class="tog{" on" if on else ""}" data-k=chrome_extensions aria-label="toggle"></button></div>')
+    if not on:
+        return html
+    if found is None:
+        return html + '<div class=set><small>Looking through Chrome&#39;s profiles...</small></div>'
+    if not found:
+        return html + ('<div class=set><small>No extensions were found in Chrome on this PC.</small>'
+                       '<button class="act link" data-chrome=scan>Look again</button></div>')
+    rows = []
+    for f in found:
+        if f.get('added'):
+            button = '<button class=act data-chrome=one disabled>Added</button>'
+        elif f.get('problem'):
+            button = '<button class=act data-chrome=one disabled>Not supported</button>'
+        else:
+            button = '<button class=act data-chrome=one>Add</button>'
+        note = f' - {escape(f["problem"])}' if f.get('problem') and not f.get('added') else ''
+        version = f' <span class=ver>v{escape(f["version"])}</span>' if f.get('version') else ''
+        rows.append(f'<div class=set data-ckey="{escape(f["key"])}"><div class=txt><div>{escape(f["name"])}{version}</div>'
+                    f'<small>In {escape(f["from"])}{note}</small></div>{button}</div>')
+    addable = sum(1 for f in found if not f.get('added') and not f.get('problem'))
+    tools = ('<div class=set><small>Installed in Chrome</small><span style="flex:1"></span>'
+             + (f'<button class=act data-chrome=all>Add all ({addable})</button>' if addable else '')
+             + '<button class="act link" data-chrome=scan>Look again</button></div>')
+    return html + tools + ''.join(rows)
+
+
 def settings_html(cookies: bool, tab_sleep: bool, sleep_minutes: int, update_check: bool, version: str,
                   engines: list[tuple[str, str]] | None = None, engine: str = 'brave',
                   bookmarks_bar: bool = True, update_note: str = '', performance: bool = False,
                   default_ok: bool = False, restore_tabs: bool = True, passwords: bool = True,
                   never_sites: int = 0, extensions: list[dict] | None = None, ext_note: str = '',
-                  ext_supported: bool = True, focus: str = '', suggestions: bool = True) -> str:
+                  ext_supported: bool = True, focus: str = '', suggestions: bool = True,
+                  chrome_on: bool = False, chrome_found: list[dict] | None = None) -> str:
     """Everything Lite can be tuned for, with switches that take effect right away.
-    focus: the id of a section to scroll to (the menu's Extensions item opens there)."""
+    focus: the id of a section to scroll to (the menu's Extensions item opens there).
+    chrome_on: the "Use extensions installed in Chrome" switch; chrome_found: what Lite found in
+    Chrome's profiles (None: still looking)."""
     opts = ''.join(f"<option value={eid}{' selected' if eid == engine else ''}>{name}</option>"
                    for eid, name in (engines or []))
     rows = ''.join(
         f'<div class=set data-ext={_js_str(e["id"])}><div class=txt><div>{escape(e["name"])} '
         f'<span class=ver>v{escape(e["version"])}</span></div>'
-        f'<small>{"From the Chrome Web Store" if e.get("source") == "store" else "From a folder"}'
+        f'<small>{_ext_source(e)}'
         f'{"" if e.get("enabled", True) else " - off"}</small></div>'
         + ('<button class="act link" data-x=options>Options</button>' if e.get('options') else '')
         + ('<button class="act link" data-x=popup>Open</button>' if e.get('popup') else '')
@@ -329,6 +375,7 @@ def settings_html(cookies: bool, tab_sleep: bool, sleep_minutes: int, update_che
         ext_add = ('<div class=set><small>This copy of the Microsoft Edge WebView2 Runtime cannot run extensions. '
                    'Update it (it updates with Microsoft Edge) and restart Lite.</small></div>')
     ext_note_html = f'<div class=set><small id=ext-note>{escape(ext_note)}</small></div>' if ext_note else ''
+    chrome_html = _chrome_section(chrome_on, chrome_found) if ext_supported else ''
     sites = '1 site' if never_sites == 1 else f'{never_sites} sites'
     never = (f'<div class=set><div class=txt><div>Sites you said "Never" to</div>'
              f'<small>Lite does not offer to save passwords on {sites}.</small></div>'
@@ -383,6 +430,7 @@ def settings_html(cookies: bool, tab_sleep: bool, sleep_minutes: int, update_che
 <small>Add one from the Chrome Web Store - FrankerFaceZ, Dark Reader, SponsorBlock... Lite checks its signature, keeps it up to date, and runs it in normal tabs (not private ones). An ad blocker is not needed: Shields already are one.</small></div></div>
 {rows}
 {ext_add}
+{chrome_html}
 {ext_note_html}
 </section>
 
@@ -442,6 +490,12 @@ document.getElementById('extensions').addEventListener('click',e=>{{
   else if(x==='remove'){{if(b.classList.contains('armed'))post({{cmd:'extremove',id}});
     else{{b.classList.add('armed');b.textContent='Click again to remove'}}}}
   else post({{cmd:'extopen',id,page:x}})}});
+document.getElementById('extensions').addEventListener('click',e=>{{
+  const b=e.target.closest('[data-chrome]');if(!b||b.disabled)return;
+  if(b.dataset.chrome==='scan')post({{cmd:'extchromescan'}});
+  else if(b.dataset.chrome==='all')post({{cmd:'extchrome',keys:[...document.querySelectorAll('[data-ckey]')]
+    .filter(r=>r.querySelector('[data-chrome=one]:not([disabled])')).map(r=>r.dataset.ckey)}});
+  else{{const r=b.closest('[data-ckey]');if(r){{b.disabled=true;b.textContent='Adding...';post({{cmd:'extchrome',keys:[r.dataset.ckey]}})}}}}}});
 const focus={_js_str(focus)};
 if(focus&&document.getElementById(focus))document.getElementById(focus).scrollIntoView({{block:'start'}});
 </script></body></html>"""
