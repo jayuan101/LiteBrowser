@@ -198,6 +198,74 @@ s.items['x'] = {'folder': copied['folder']}
 s.throw_away(copied['folder'])
 check('a folder in use is never thrown away', copied['folder'] not in s.trash)
 
+# ---- extensions installed in Chrome ----------------------------------------------------
+def write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(data if isinstance(data, str) else json.dumps(data))
+
+
+appdata = os.path.join(tmp, 'LocalAppData')
+user_data = os.path.join(appdata, 'Google', 'Chrome', 'User Data')
+write(os.path.join(user_data, 'Local State'), {'profile': {'info_cache': {'Default': {'name': 'Jay'}, 'Profile 1': {'name': 'Work'}}}})
+good_id, theme_id, app_id, old_id, broken_id = 'b' * 32, 'c' * 32, 'd' * 32, 'e' * 32, 'f' * 32
+ext_dir = os.path.join(user_data, 'Default', 'Extensions')
+for ver in ('1.0_0', '1.10_0', '1.9_0'):  # 1.10 is the newest, not 1.9
+    base = os.path.join(ext_dir, good_id, ver)
+    write(os.path.join(base, 'manifest.json'), {'manifest_version': 3, 'name': 'Good', 'version': ver.split('_')[0], 'key': 'AAAA',
+                                                'action': {'default_popup': 'p.html'}})
+    write(os.path.join(base, '_metadata', 'verified_contents.json'), '[]')
+    write(os.path.join(base, '_locales', 'en', 'messages.json'), '{}')
+    write(os.path.join(base, 'js', '_private.js'), '//')  # deeper "_" names belong to the extension
+write(os.path.join(ext_dir, theme_id, '2_0', 'manifest.json'), {'manifest_version': 3, 'name': 'Dark Theme', 'version': '2', 'theme': {}})
+write(os.path.join(user_data, 'Profile 1', 'Extensions', app_id, '1_0', 'manifest.json'),
+      {'manifest_version': 2, 'name': 'Old App', 'version': '1', 'app': {'launch': {}}})
+write(os.path.join(ext_dir, old_id, '1_0', 'manifest.json'),
+      {'manifest_version': 3, 'name': 'Future', 'version': '1', 'minimum_chrome_version': '999'})
+write(os.path.join(ext_dir, broken_id, '1_0', 'manifest.json'), '{not json')
+os.makedirs(os.path.join(ext_dir, 'Temp'))  # Chrome's scratch folder is not an extension
+
+found = {f['id']: f for f in ex.find_chrome_extensions(appdata, '140.0.3485.54')}
+check('chrome: every extension in every profile is found', set(found) == {good_id, theme_id, app_id, old_id, broken_id}, str(list(found)))
+check('chrome: the newest version folder is used (1.10 over 1.9)',
+      found[good_id]['version'] == '1.10' and found[good_id]['folder'].endswith('1.10_0'), found[good_id]['folder'])
+check("chrome: the profile's own name is shown", found[good_id]['profile'] == 'Jay' and found[app_id]['profile'] == 'Work')
+check('chrome: a supported extension has no problem', found[good_id]['problem'] == '')
+check('chrome: themes, apps, too-new and broken ones say why not',
+      'theme' in found[theme_id]['problem'] and 'app' in found[app_id]['problem']
+      and 'Chrome 999' in found[old_id]['problem'] and "manifest.json can't be read" in found[broken_id]['problem'],
+      str({k: v['problem'] for k, v in found.items()}))
+check('chrome: no Chrome on this PC is just an empty list', ex.find_chrome_extensions(os.path.join(tmp, 'nothing')) == []
+      and ex.find_chrome_extensions('') == [])
+
+cs = ex.Extensions(os.path.join(tmp, 'chrome-store'))
+entry = cs.copy_chrome(found[good_id], '140.0.0.0')
+check('chrome: the copy lives in the store, not in Chrome', entry['folder'].startswith(cs.folder) and entry['origin'] == found[good_id]['folder'])
+check("chrome: Chrome's _metadata is left out, _locales and the extension's own files stay",
+      not os.path.exists(os.path.join(entry['folder'], '_metadata'))
+      and os.path.isdir(os.path.join(entry['folder'], '_locales'))
+      and os.path.isfile(os.path.join(entry['folder'], 'js', '_private.js')))
+check('chrome: the entry remembers where it came from and keeps the store key',
+      entry['source'] == 'chrome' and entry['chrome_id'] == good_id and entry['chrome_from'] == 'Chrome - Jay'
+      and entry['has_key'] and entry['popup'] == 'p.html', str(entry))
+check("chrome: Chrome's files are untouched", os.path.isdir(os.path.join(found[good_id]['folder'], '_metadata')))
+for label, key in (('a theme', theme_id), ('an app', app_id), ('one needing a newer engine', old_id)):
+    try:
+        cs.copy_chrome(found[key], '140.0.0.0')
+        check(f'chrome: {label} is refused', False, 'copied')
+    except ValueError as e:
+        check(f'chrome: {label} is refused, with a reason', bool(str(e)) and not os.path.isdir(os.path.join(cs.folder, f'chrome-{key}')), str(e))
+cs.items[good_id] = dict(entry, id=good_id)
+check('chrome: the same extension is recognised as added already', cs.chrome_entry(good_id)[0] == good_id
+      and cs.chrome_entry('z' * 32) is None)
+check('chrome: no update while Chrome has nothing newer', cs.chrome_update(cs.items[good_id]) is None)
+newer = os.path.join(ext_dir, good_id, '2.0_0')
+write(os.path.join(newer, 'manifest.json'), {'manifest_version': 3, 'name': 'Good', 'version': '2.0'})
+upd = cs.chrome_update(cs.items[good_id])
+check("chrome: Chrome's newer version is copied in as an update",
+      upd is not None and upd['version'] == '2.0' and upd['origin'] == newer and upd['folder'] != entry['folder']
+      and upd['chrome_from'] == 'Chrome - Jay', str(upd))
+
 # ---- plain reasons ---------------------------------------------------------------------
 check('explain: unknown ID', ex.explain(urllib.error.HTTPError('u', 404, 'x', None, None)).startswith('the Chrome Web Store has no'))
 check('explain: offline', ex.explain(urllib.error.URLError('down')) == 'no connection to the Chrome Web Store')

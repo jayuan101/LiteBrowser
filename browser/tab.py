@@ -270,6 +270,8 @@ class Tab:
                                                extensions=self.app._extensions_data(),
                                                ext_note=self.app.ext_note,
                                                ext_supported=self.app.engine.extensions,
+                                               chrome_on=self.app._chrome_on(),
+                                               chrome_found=self.app._chrome_data(),
                                                focus=focus,
                                                suggestions=s.get('search_suggestions', True)))
         self.app.refresh_chrome(self)
@@ -759,6 +761,14 @@ class Tab:
             self.app.toggle_extension(str(msg.get('id', '')), bool(msg.get('on')))
         elif cmd == 'extremove':
             self.app.remove_extension(str(msg.get('id', '')))
+        elif cmd == 'extchrome':  # one, or every listed, extension installed in Chrome
+            keys = msg.get('keys')
+            if isinstance(keys, list):
+                self.app.add_chrome_extensions([str(k)[:400] for k in keys[:500]])
+        elif cmd == 'extchromescan':
+            self.app.chrome_found = None
+            self.app.scan_chrome_extensions()
+            self.app._refresh_settings_pages(focus='extensions')
         elif cmd == 'extopen':
             self.app.open_extension_page(str(msg.get('id', '')), str(msg.get('page', '')))
         elif cmd == 'update':
