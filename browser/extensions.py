@@ -8,6 +8,9 @@ extension whose files change), and handed to WebView2, which runs it in every no
 not in private tabs. WebView2 draws no toolbar buttons for extensions, so an extension's
 pop-up and options page open as tabs. Once a day Lite asks for newer versions.
 
+Opt-in, the extensions already installed in Google Chrome on this PC can be used too:
+find_chrome_extensions() lists them (read-only) and copy_chrome() copies the ones picked.
+
 This module is plain Python (download, verify, unpack, remember); app.py does the WebView2 part.
 """
 import base64
@@ -257,6 +260,108 @@ def explain(error: BaseException) -> str:
     return str(error) or type(error).__name__
 
 
+# ---- extensions already installed in Google Chrome on this PC ---------------------------
+# Chrome keeps each one unpacked at <User Data>\<profile>\Extensions\<id>\<version>_0, with the
+# Web Store key in its manifest, so a copy keeps the extension's store ID in Lite too. Lite only
+# reads from there (opt-in: the "Use extensions installed in Chrome" setting) and copies what the
+# user picks; Chrome's own files are never changed. Chrome updates a folder by adding a new
+# version beside it, which Lite picks up in its daily check.
+CHROME_ROOTS = [  # label, User Data folder under %LOCALAPPDATA%
+    ('Chrome', os.path.join('Google', 'Chrome', 'User Data')),
+    ('Chrome Beta', os.path.join('Google', 'Chrome Beta', 'User Data')),
+    ('Chrome Canary', os.path.join('Google', 'Chrome SxS', 'User Data')),
+]
+
+
+def unsupported_reason(manifest: dict, browser_version: str = '') -> str:
+    """Why WebView2 cannot run this, in plain words; '' when it should load."""
+    if 'theme' in manifest:
+        return 'it is a Chrome theme, and Lite has its own look'
+    if 'app' in manifest:
+        return 'it is a Chrome app, not an extension'
+    mv = manifest.get('manifest_version')
+    if mv not in (2, 3):
+        return f'it uses manifest version {mv}, which WebView2 does not load'
+    wanted = str(manifest.get('minimum_chrome_version') or '')
+    if wanted and browser_version and _version(wanted) > _version(browser_version):
+        return f'it needs Chrome {wanted} or newer (this WebView2 is {browser_version.split(".")[0]})'
+    return ''
+
+
+def _profile_names(user_data: str) -> dict[str, str]:
+    """Profile folder -> the name Chrome shows for it ('Default' -> 'Jay')."""
+    try:
+        with open(os.path.join(user_data, 'Local State'), encoding='utf-8') as f:
+            cache = json.load(f).get('profile', {}).get('info_cache', {})
+        return {k: str(v.get('name') or k) for k, v in cache.items() if isinstance(v, dict)}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _newest_version_folder(ext_dir: str) -> str:
+    """The newest <version>_N folder Chrome keeps for one extension; '' when there is none."""
+    best, best_v = '', None
+    try:
+        names = os.listdir(ext_dir)
+    except OSError:
+        return ''
+    for name in names:
+        folder = os.path.join(ext_dir, name)
+        if not os.path.isfile(os.path.join(folder, 'manifest.json')):
+            continue  # Chrome's half-finished update ("Temp") or something else
+        v = _version(name.split('_')[0]) + (int(name.rsplit('_', 1)[1]) if re.fullmatch(r'.+_\d+', name) else 0,)
+        if best_v is None or v > best_v:
+            best, best_v = folder, v
+    return best
+
+
+def find_chrome_extensions(local_appdata: str | None = None, browser_version: str = '') -> list[dict]:
+    """Every extension installed in Chrome on this PC, newest version only, one per profile:
+    {'key', 'id', 'name', 'version', 'folder', 'browser', 'profile', 'problem'}."""
+    base = local_appdata if local_appdata is not None else os.environ.get('LOCALAPPDATA', '')
+    out = []
+    if not base:
+        return out
+    for label, root_name in CHROME_ROOTS:
+        user_data = os.path.join(base, root_name)
+        if not os.path.isdir(user_data):
+            continue
+        names = _profile_names(user_data)
+        for profile in sorted(os.listdir(user_data)):
+            ext_root = os.path.join(user_data, profile, 'Extensions')
+            if not os.path.isdir(ext_root):
+                continue
+            for ext_id in sorted(os.listdir(ext_root)):
+                if not re.fullmatch(r'[a-p]{32}', ext_id):
+                    continue
+                folder = _newest_version_folder(os.path.join(ext_root, ext_id))
+                if not folder:
+                    continue
+                try:
+                    manifest = _read_manifest(folder)
+                    info = describe(folder, manifest)
+                    problem = unsupported_reason(manifest, browser_version)
+                except (OSError, ValueError) as e:
+                    info, problem = {'name': ext_id, 'version': ''}, explain(e)
+                out.append({'key': f'{label}/{profile}/{ext_id}', 'id': ext_id, 'name': info['name'],
+                            'version': info['version'], 'folder': folder, 'browser': label,
+                            'profile': names.get(profile, profile), 'problem': problem})
+    return out
+
+
+def _chrome_ignore(top: str):
+    """For copytree: leave out Chrome's own bookkeeping in an installed extension. Top-level names
+    starting with '_' are reserved (only _locales is the extension's), and WebView2 refuses to
+    load a folder with Chrome's _metadata in it."""
+    top = os.path.realpath(top)
+
+    def ignore(src: str, names: list[str]) -> list[str]:
+        if os.path.realpath(src) != top:
+            return []  # deeper folders are the extension's own
+        return [n for n in names if n.startswith('_') and n != '_locales']
+    return ignore
+
+
 class Extensions:
     """What Lite installed: extensions.json plus one folder per extension version under `folder`."""
 
@@ -328,6 +433,56 @@ class Extensions:
         folder = os.path.join(self.folder, f'folder-{tag}', f'{re.sub(r"[^\w.]", "_", info["version"])}-{int(time.time())}')
         shutil.copytree(path, folder)
         return dict(info, folder=folder, source='folder', origin=os.path.abspath(path), enabled=True)
+
+    def copy_chrome(self, found: dict, browser_version: str = '') -> dict:
+        """One of find_chrome_extensions()'s results, copied in (Chrome updates its folder in place
+        of the old one, and WebView2 drops an extension whose files change or vanish)."""
+        src = found['folder']
+        manifest = _read_manifest(src)
+        problem = unsupported_reason(manifest, browser_version)
+        if problem:
+            raise ValueError(problem)
+        info = describe(src, manifest)
+        safe_version = re.sub(r'[^\w.]', '_', info['version']) or 'unknown'
+        folder = os.path.join(self.folder, f'chrome-{found["id"]}', f'{safe_version}-{int(time.time() * 1000)}')
+        part = folder + '.part'
+        shutil.rmtree(part, ignore_errors=True)
+        try:
+            shutil.copytree(src, part, ignore=_chrome_ignore(src))
+            _read_manifest(part)  # the copy is whole
+            os.replace(part, folder)
+        except Exception:
+            shutil.rmtree(part, ignore_errors=True)
+            raise
+        return dict(info, folder=folder, source='chrome', origin=src, chrome_id=found['id'],
+                    chrome_from=f'{found.get("browser", "Chrome")} - {found.get("profile", "")}'.rstrip(' -'),
+                    has_key='key' in manifest, enabled=True)
+
+    def chrome_update(self, entry: dict, browser_version: str = '') -> dict | None:
+        """Worker thread: Chrome has a newer version of an extension copied from it -> its copy
+        (not saved yet); None when Chrome's is not newer, or is gone."""
+        origin = entry.get('origin') or ''
+        newest = _newest_version_folder(os.path.dirname(origin)) if origin else ''
+        if not newest:
+            return None
+        try:
+            manifest = _read_manifest(newest)
+        except (OSError, ValueError):
+            return None
+        if _version(str(manifest.get('version') or '')) <= _version(entry.get('version', '')):
+            return None
+        found = {'id': entry.get('chrome_id', ''), 'folder': newest}
+        new = self.copy_chrome(found, browser_version)
+        new['chrome_from'] = entry.get('chrome_from', new['chrome_from'])
+        return new
+
+    def chrome_entry(self, chrome_id: str) -> tuple[str, dict] | None:
+        """(Lite's ID, entry) of an installed extension that is this Chrome one - copied from Chrome,
+        or the same extension added from the Web Store."""
+        for ext_id, e in self.items.items():
+            if chrome_id in (ext_id, e.get('chrome_id'), e.get('store_id')):
+                return ext_id, e
+        return None
 
     def forget(self, ext_id: str) -> dict | None:
         """Drop an entry; its files go at the next start."""

@@ -291,6 +291,33 @@ check('settings: says when WebView2 cannot run extensions',
       and 'id=ext-link' not in pages.settings_html(False, True, 45, False, '0.2.9', ext_supported=False))
 check('menu: Extensions, and Add on a Web Store page', "'extensions', I.puzzle" in panel and "d.store ? ['addext'" in panel)
 
+# ---- extensions installed in Chrome (opt-in) -------------------------------------------
+st_default = pages.settings_html(False, True, 45, False, '0.2.9')
+check('chrome extensions: off by default - the switch is shown off and nothing is listed',
+      '<button class="tog" data-k=chrome_extensions' in st_default and 'data-ckey="' not in st_default
+      and 'Installed in Chrome' not in st_default)
+check('chrome extensions: no switch when WebView2 cannot run extensions',
+      'chrome_extensions' not in pages.settings_html(False, True, 45, False, '0.2.9', ext_supported=False, chrome_on=True))
+check('chrome extensions: on, while still looking',
+      'Looking through Chrome' in pages.settings_html(False, True, 45, False, '0.2.9', chrome_on=True, chrome_found=None))
+check('chrome extensions: on, and Chrome has none',
+      'No extensions were found' in pages.settings_html(False, True, 45, False, '0.2.9', chrome_on=True, chrome_found=[]))
+found = [{'key': 'Chrome/Default/' + 'b' * 32, 'name': 'Dark <Reader>', 'version': '4.9', 'from': 'Chrome - Jay', 'problem': '', 'added': False},
+         {'key': 'Chrome/Default/' + 'c' * 32, 'name': 'Ocean', 'version': '2', 'from': 'Chrome - Jay',
+          'problem': 'it is a Chrome theme, and Lite has its own look', 'added': False},
+         {'key': 'Chrome/Profile "1"/' + 'd' * 32, 'name': 'uBlock', 'version': '1', 'from': 'Chrome - Work', 'problem': '', 'added': True}]
+st_chrome = pages.settings_html(False, True, 45, False, '0.2.9', chrome_on=True, chrome_found=found,
+                                extensions=[{'id': 'd' * 32, 'name': 'uBlock', 'version': '1', 'source': 'chrome', 'from': 'Chrome - Work'}])
+scripts_ok('settings page with Chrome extensions listed', st_chrome)
+check('chrome extensions: each found one has Add, Added or Not supported with the reason',
+      'Dark &lt;Reader&gt;' in st_chrome and '>Add</button>' in st_chrome and 'disabled>Added<' in st_chrome
+      and 'disabled>Not supported<' in st_chrome and 'Chrome theme' in st_chrome)
+check('chrome extensions: Add all counts only the addable ones, and Look again is there',
+      'Add all (1)' in st_chrome and 'data-chrome=scan' in st_chrome)
+check('chrome extensions: keys are quoted safely in the page', 'data-ckey="Chrome/Profile &quot;1&quot;/' in st_chrome)
+check('chrome extensions: an added one says where it was copied from', 'Copied from Chrome - Work' in st_chrome)
+check('chrome extensions: the page sends extchrome / extchromescan', "cmd:'extchrome'" in st_chrome and "cmd:'extchromescan'" in st_chrome)
+
 key = privacy.new_session_key()
 scripts_ok('fingerprinting script', f'<script>{privacy.fingerprint_js(key)}</script>')
 check('session keys differ between sessions (and private tabs)', key != privacy.new_session_key())
