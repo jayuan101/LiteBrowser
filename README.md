@@ -88,20 +88,26 @@ Chromium engine already installed with Windows) with Brave-style Shields.
   WebView2 draws no toolbar buttons for extensions, so an extension's pop-up
   and options page open as a tab (Open / Options in Settings). An unpacked
   extension folder can be added too ("From a folder...").
-- **Extensions you already have in Chrome** (optional, off by default): turn on
-  "Use extensions installed in Chrome" in Settings > Extensions. Lite then lists
-  the extensions in every Chrome profile on this PC (Chrome, Chrome Beta and
-  Canary) and you pick them with Add, or Add all. Lite copies each one into its
-  own profile and leaves Chrome's files alone; a Web Store extension keeps its
-  store ID, so it is the same extension Chrome runs. Like every extension in
-  Lite, they run in all normal tabs and stay installed between starts, and once
-  a day Lite takes the newer version after Chrome has updated one. Themes,
-  Chrome apps, very old manifests and extensions that need a newer engine are
-  shown as "Not supported" with the reason; if WebView2 refuses to load one,
-  the note under the list says what it reported. Turning the setting off
-  switches the copied extensions off (each keeps its own on/off switch for
-  when you turn it back on) and Lite stops looking at Chrome. Settings and
-  sign-ins stored inside the extension in Chrome are not carried over.
+- **Use extensions installed in Chrome** is optional and off by default.
+  Open **Settings → Extensions** (Ctrl+,) and switch it on to list extensions
+  from local Chrome, Beta, Dev and Canary profiles. Choose **Add** next to
+  an extension you trust. **Add all** asks for confirmation and uses the first
+  supported copy of each ID. **Look again** refreshes the list.
+  Reload open pages to see changes.
+  - Lite copies the extension files into its own profile. Chrome's settings,
+    accounts and browsing data stay in Chrome. An extension can read or change
+    pages according to its permissions. Only add code you trust.
+  - Your choices persist across restarts and apply to all normal tabs.
+    Private tabs stay separate. The master switch pauses imported copies and
+    stops Chrome checks while keeping individual switches. Web Store and
+    manually added folder extensions stay independent.
+  - Lite checks enabled copies for newer versions in Chrome during its daily
+    update check. Removing one from Chrome leaves its Lite copy installed.
+    Use **Remove** in Lite to delete that copy.
+  - Themes, Chrome apps and incompatible manifests show a reason in the list.
+    WebView2 can reject other extensions or lack APIs they need. Check the
+    message at the top of Extensions, update the WebView2 Runtime if needed,
+    then retry. A successful install does not guarantee every feature works.
 - **PAI, built in** (the robot button, or Ctrl+Shift+A): a side panel that chats with PAI, the
   personal assistant running on this PC (http://127.0.0.1:8010). "Summarize this page" and
   "Ask about this page" send the page's title, address, selected text and readable text with
@@ -195,6 +201,21 @@ and writes `dist\Lite\Lite.exe` plus `dist\Lite-windows-x64.zip`.
 | `scratch/` | Tests (`test_*.py`) and `drive.py`, a scripted driver for the real browser |
 
 Run the tests with `python scratch/test_filters.py` (and the other `test_*.py`).
+
+### Verify installed Chrome extensions on Windows
+
+Run these commands in the project's Python environment.
+
+    python scratch/test_extensions.py
+    python scratch/test_ui.py
+    python scratch/test_chrome_profile.py
+
+The last test starts three hidden Lite sessions against a local test page.
+It uses a temporary Chrome folder and Lite profile, checks normal and private
+tabs, then checks restart, opt-out, re-enabling and removal. To verify manually,
+run `python main.py`, add one supported extension in Settings, reload a page it
+affects and open a second normal tab. Restart Lite, turn the switch off and
+reload both pages. The extension should stop affecting them.
 
 ## License
 

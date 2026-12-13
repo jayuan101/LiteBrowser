@@ -38,7 +38,7 @@ from .webview2 import (
 )
 
 APP_NAME = 'Lite'
-APP_VERSION = '0.2.16'
+APP_VERSION = '0.2.17'
 
 SEARCH_ENGINES = {  # id -> (name, query URL); Brave is the default, the rest are one click away in Settings
     'brave': ('Brave', 'https://search.brave.com/search?q='),
@@ -155,6 +155,8 @@ class App:
         # look through Chrome's profiles found; None until Lite has looked.
         self.chrome_found: list[dict] | None = None
         self._chrome_scanning = False
+        self._chrome_adding = False
+        self._chrome_generation = 0  # invalidate pending worker results on opt-out
         self.import_note = ''  # result of the last bookmark/password import, shown on the library page
         self.antivirus = AntivirusScanner()
         self.update_banner: dict | None = None  # a newer release exists -> banner on the new tab page
@@ -283,8 +285,12 @@ class App:
 
     def later(self, fn):
         """Run fn on the UI thread (safe from worker threads and from inside WebView2 events)."""
+        # A scan, copy or delayed address suggestion may finish after the
+        # form has closed. Never enter pythonnet during interpreter shutdown.
+        if self.closing:
+            return
         try:
-            self.form.BeginInvoke(Action(fn))
+            self.form.BeginInvoke(Action(lambda: None if self.closing else fn()))
         except Exception:
             pass  # the form is gone (shutting down); there is nothing left to run fn on
 
@@ -474,6 +480,8 @@ class App:
 
     def _suggest_close(self, soon: bool = False) -> None:
         """Close the list. soon=True waits a moment, in case a click on a row is what closed the field."""
+        if self.closing or self.suggest_popup.view is None:
+            return
         if not soon:
             self.suggest_popup.hide()
             return
@@ -1095,45 +1103,85 @@ class App:
     def _chrome_on(self) -> bool:
         """The opt-in "Use extensions installed in Chrome" setting. Off (the default): Lite never
         looks at Chrome, and extensions copied from it earlier stay installed but switched off."""
-        return bool(self.settings.get('chrome_extensions', False))
+        return self.engine.extensions and self.settings.get('chrome_extensions', False) is True
 
     def _wanted_on(self, entry: dict) -> bool:
         """Should WebView2 run this extension now: its own switch, and for one copied from Chrome,
         the Chrome setting too."""
         return entry.get('enabled', True) and (entry.get('source') != 'chrome' or self._chrome_on())
 
-    def _sync_extensions(self):
-        """Start-up: WebView2 keeps the extensions it was given, but drops one whose files changed -
-        bring those back, adopt the on/off state it remembers, then check for new versions."""
-        profile = self._profile()
-        if profile is None:
-            return
-        task = profile.GetBrowserExtensionsAsync()
+    def _extension_call(self, start, success, failure):
+        """WebView2 may reject a call immediately or fault/cancel the returned task."""
+        def failed(error):
+            cause = getattr(error, 'InnerException', None) or error
+            message = str(getattr(cause, 'Message', cause)).strip().splitlines()
+            failure(message[0][:180] if message else 'WebView2 rejected the request')
 
-        def done(t):
-            loaded = {} if t.IsFaulted else {str(e.Id): e for e in t.Result}
-            for ext_id, entry in list(self.extensions.items.items()):
-                if ext_id in loaded:
-                    ext = loaded[ext_id]
-                    if entry.get('source') == 'chrome' and not self._chrome_on():
-                        if ext.IsEnabled:
-                            ext.EnableAsync(False)  # the Chrome setting is off: keep its own switch as it was
-                    else:
-                        entry['enabled'] = bool(ext.IsEnabled)
-                elif os.path.isdir(entry['folder']):
-                    self._load_extension(entry, quiet=True)
-            if self.extensions.due_for_update_check():
-                threading.Thread(target=self._update_extensions, args=(self._browser_version(),), daemon=True).start()
+        def done(task):
+            if task.IsCanceled:
+                failure('WebView2 cancelled the request')
+            elif task.IsFaulted:
+                failed(task.Exception)
+            else:
+                success(task)
+        try:
+            task = start()
+        except Exception as exc:
+            failed(exc)
+            return
         self._then(task, done)
 
-    def _with_extension(self, ext_id: str, fn):
-        """fn(WebView2's extension object, or None) for one installed extension."""
+    def _installed_extensions(self, fn):
         profile = self._profile()
         if profile is None:
-            fn(None)
+            self._extension_note('Extensions are unavailable. Update the WebView2 Runtime and restart Lite.')
             return
-        task = profile.GetBrowserExtensionsAsync()
-        self._then(task, lambda t: fn(None if t.IsFaulted else next((e for e in t.Result if str(e.Id) == ext_id), None)))
+        self._extension_call(profile.GetBrowserExtensionsAsync,
+                             lambda t: fn({str(e.Id): e for e in t.Result}),
+                             lambda why: self._extension_note(f"Couldn't list WebView2 extensions: {why}"))
+
+    def _set_extension_enabled(self, ext, entry, on, success=None, failure=None):
+        def failed(why):
+            message = f"Couldn't turn {entry['name']} {'on' if on else 'off'}: {why}"
+            if not on:
+                message += ' It may still be running. Restart Lite and check again.'
+            (failure or self._extension_note)(message)
+        self._extension_call(lambda: ext.EnableAsync(on), lambda t: success() if success else None, failed)
+
+    def _sync_extensions(self, chrome_only=False):
+        """Reconcile Lite's selections with one snapshot of the shared profile."""
+        if not self.engine.extensions:
+            return
+
+        def done(loaded):
+            for ext_id, entry in list(self.extensions.items.items()):
+                chrome = entry.get('source') == 'chrome'
+                if chrome_only and not chrome:
+                    continue
+                ext = loaded.get(ext_id)
+                if ext is not None:
+                    if chrome:
+                        # A paused extension is disabled in WebView2. Its own
+                        # preference lives in Lite and survives that pause.
+                        wanted = self._wanted_on(entry)
+                        if bool(ext.IsEnabled) != wanted:
+                            self._set_extension_enabled(ext, entry, wanted)
+                    else:
+                        entry['enabled'] = bool(ext.IsEnabled)
+                elif chrome and not self._wanted_on(entry):
+                    # AddBrowserExtensionAsync starts an extension immediately.
+                    # Never re-add a paused or individually disabled copy.
+                    continue
+                elif os.path.isdir(entry['folder']):
+                    self._load_extension(entry, quiet=True)
+                elif chrome:
+                    self._extension_note(f"Missing files for {entry['name']}. Remove it and add it again.")
+            if not chrome_only and self.extensions.due_for_update_check():
+                threading.Thread(target=self._update_extensions, args=(self._browser_version(),), daemon=True).start()
+        self._installed_extensions(done)
+
+    def _with_extension(self, ext_id: str, fn):
+        self._installed_extensions(lambda loaded: fn(loaded.get(ext_id)))
 
     def _extension_note(self, note: str):
         self.ext_note = note
@@ -1145,42 +1193,57 @@ class App:
         on_done(error or '') is called once WebView2 has answered, e.g. to sum up several adds.
         replaces: the ID of the version this one updates, if WebView2 gives the new folder another ID
         (an extension without a key in its manifest is known by its folder)."""
+        def failed(reason):
+            if entry.get('source') == 'chrome' and not reason.startswith("Couldn't"):
+                reason = f'WebView2 rejected this copy. Check Chrome for an update and try again. {reason}'
+            if not any(e['folder'] == entry['folder'] for e in self.extensions.items.values()):
+                self.extensions.discard(entry['folder'])
+            if on_done:
+                on_done(reason)
+            else:
+                self._extension_note(f"Couldn't load {entry['name']}: {reason}")
+
         profile = self._profile()
         if profile is None:
-            if on_done:
-                on_done('this WebView2 cannot run extensions')
+            failed('update the WebView2 Runtime and restart Lite')
             return
-        task = profile.AddBrowserExtensionAsync(entry['folder'])
 
         def done(t):
-            if t.IsFaulted:
-                reason = str(t.Exception.InnerException.Message if t.Exception.InnerException else t.Exception)
-                print('extension failed to load:', entry['folder'], reason)
-                if not any(e['folder'] == entry['folder'] for e in self.extensions.items.values()):
-                    self.extensions.discard(entry['folder'])  # never used; an update's old version stays installed
-                if not quiet:
-                    self._extension_note(f"Couldn't add {entry['name']}: {reason.strip()[:160]}")
-                if on_done:
-                    on_done(reason.strip()[:160] or 'WebView2 would not load it')
-                return
             ext = t.Result
             ext_id = str(ext.Id)
             old = self.extensions.items.get(ext_id)
             self.extensions.items[ext_id] = dict(entry, id=ext_id)
-            self.extensions.keep(entry['folder'])
-            self.extensions.save()
+            try:
+                self.extensions.keep(entry['folder'])
+                self.extensions.save()
+            except OSError as error:
+                # WebView2 enables new additions immediately. Do not leave an
+                # untracked extension running if Lite cannot save its record.
+                self.extensions.items.pop(ext_id, None)
+                if old:
+                    self.extensions.items[ext_id] = old
+                reason = f"Couldn't save extension settings: {extensions.explain(error)}"
+                self._set_extension_enabled(ext, entry, False, lambda: failed(reason), failed)
+                return
             if old and old['folder'] != entry['folder']:
                 self.extensions.throw_away(old['folder'])  # the version this one replaced in place
             if replaces and replaces != ext_id and replaces in self.extensions.items:
                 self.remove_extension(replaces, note=False)  # a new ID: the old version goes, not stays beside it
-            if bool(ext.IsEnabled) != self._wanted_on(entry):
-                ext.EnableAsync(self._wanted_on(entry))  # e.g. added back after a removal (which left it off)
-            if not quiet:
-                verb = 'Updated' if updated else 'Added'
-                self._extension_note(f"{verb} {entry['name']} {entry['version']} - reload a page to see it there.")
-            if on_done:
-                on_done('')
-        self._then(task, done)
+
+            def success():
+                if not quiet:
+                    verb = 'Updated' if updated else 'Added'
+                    self._extension_note(f"{verb} {entry['name']} {entry['version']} - reload a page to see it there.")
+                if on_done:
+                    on_done('')
+
+            wanted = self._wanted_on(entry)
+            if bool(ext.IsEnabled) != wanted:
+                self._set_extension_enabled(ext, entry, wanted, success, failed)
+            else:
+                success()
+
+        self._extension_call(lambda: profile.AddBrowserExtensionAsync(entry['folder']), done, failed)
 
     def add_extension(self, text: str):
         """A Chrome Web Store link (or ID) from the settings page or the menu."""
@@ -1227,28 +1290,38 @@ class App:
     def toggle_extension(self, ext_id: str, on: bool):
         def toggle(ext):
             entry = self.extensions.items.get(ext_id)
-            if ext is None or entry is None:
+            if entry is None or (entry.get('source') == 'chrome' and not self._chrome_on()):
                 return
-            def done(t):
-                if not t.IsFaulted:
-                    entry['enabled'] = bool(on)
-                    self.extensions.save()
-                self._extension_note(f"{entry['name']} is {'on' if on else 'off'}"
-                                     + (' - reload a page to see it there.' if on else ' - reload open pages to remove it there.'))
-            self._then(ext.EnableAsync(bool(on) and (entry.get('source') != 'chrome' or self._chrome_on())), done)
+
+            def done():
+                entry['enabled'] = on
+                self.extensions.save()
+                self._extension_note(f"{entry['name']} is {'on' if on else 'off'}. Reload open pages to apply the change.")
+
+            if ext is None and on:
+                self._load_extension(dict(entry, enabled=True), replaces=ext_id)
+            elif ext is None:
+                done()
+            else:
+                self._set_extension_enabled(ext, entry, on, done)
         self._with_extension(ext_id, toggle)
 
     def remove_extension(self, ext_id: str, note: bool = True):
-        """Off right away; its files go at the next start, and WebView2 then drops it. Not RemoveAsync:
-        after that call the WebView2 browser process keeps running once Lite has closed."""
+        """Disable first. Delete files on next start, when WebView2 has released them."""
         def remove(ext):
-            entry = self.extensions.forget(ext_id)
-            text = f"Removed {entry['name']} - reload open pages to take it off them." if entry and note else ''
-            if ext is None:
-                if text:
-                    self._extension_note(text)
+            entry = self.extensions.items.get(ext_id)
+            if not entry:
+                return
+
+            def forget():
+                self.extensions.forget(ext_id)
+                if note:
+                    self._extension_note(f"Removed {entry['name']}. Reload open pages to apply the change.")
+
+            if ext is None or not ext.IsEnabled:
+                forget()
             else:
-                self._then(ext.EnableAsync(False), lambda _t: text and self._extension_note(text))
+                self._set_extension_enabled(ext, entry, False, forget)
         self._with_extension(ext_id, remove)
 
     def open_extension_page(self, ext_id: str, which: str):
@@ -1262,14 +1335,15 @@ class App:
         """Worker thread, once a day: a newer version from the store replaces the installed one."""
         for ext_id, entry in list(self.extensions.items.items()):
             if entry.get('source') == 'chrome':
-                if not self._chrome_on():
+                if not self._wanted_on(entry):
                     continue
                 try:  # Chrome updated its copy: Lite takes the new version from Chrome, not the store
                     new = self.extensions.chrome_update(entry, version)
                     if new:
                         self.later(lambda i=ext_id, e=new, old=dict(entry): self._replace_extension(i, e, old))
-                except Exception:
-                    traceback.print_exc()  # Chrome mid-update, or the copy failed: tomorrow's check tries again
+                except Exception as error:
+                    note = f"Couldn't update {entry['name']}: {extensions.explain(error)}"
+                    self.later(lambda msg=note: self._extension_note(msg) if self._chrome_on() else None)
                 continue
             if entry.get('source') != 'store':
                 continue
@@ -1287,10 +1361,12 @@ class App:
 
     def _replace_extension(self, ext_id: str, entry: dict, old: dict):
         """Adding the new version's folder replaces the installed one in place (same ID)."""
-        if ext_id not in self.extensions.items:
-            self.extensions.discard(entry['folder'])  # removed while the update downloaded
+        current = self.extensions.items.get(ext_id)
+        if (not current or current['folder'] != old['folder']
+                or (current.get('source') == 'chrome' and not self._wanted_on(current))):
+            self.extensions.discard(entry['folder'])  # removed, changed or paused during the copy
             return
-        entry['enabled'] = old.get('enabled', True)
+        entry['enabled'] = current.get('enabled', True)
         self._load_extension(entry, updated=True, replaces=ext_id)
 
     def _extensions_data(self) -> list[dict]:
@@ -1306,37 +1382,50 @@ class App:
     def set_chrome_extensions(self, on: bool):
         """The settings switch: on lists Chrome's extensions to pick from and runs the ones picked
         before; off switches those off (each keeps its own switch for next time)."""
-        self.settings.set('chrome_extensions', bool(on))
-        def apply(ext, entry):
-            if ext is not None:
-                ext.EnableAsync(self._wanted_on(entry))
-        for ext_id, entry in self.extensions.items.items():
-            if entry.get('source') == 'chrome':
-                self._with_extension(ext_id, lambda ext, e=entry: apply(ext, e))
+        if on and not self.engine.extensions:
+            self.add_extension('')
+            return
+        saved = self.settings.set('chrome_extensions', on)
+        if not saved and on:
+            self.settings.set('chrome_extensions', False)
+            self._extension_note("Couldn't save this preference. Check that Lite can write to its profile.")
+            return
+        self._chrome_generation += 1
+        self._chrome_scanning = self._chrome_adding = False
+        self.chrome_found = None
+        self.ext_note = ''
+        if any(e.get('source') == 'chrome' for e in self.extensions.items.values()):
+            self.ext_note = 'Reload open pages to apply the change.'
+            self._sync_extensions(chrome_only=True)
         if on:
             self.scan_chrome_extensions()
-        else:
-            self.chrome_found = None
-            self.ext_note = ''
+        elif not saved:
+            self.ext_note = "Paused for this session. Lite couldn't save this preference. Check the profile folder."
         self._refresh_settings_pages(focus='extensions')
 
     def scan_chrome_extensions(self):
-        """Look through Chrome's profiles on a worker thread; the settings page shows the result."""
+        """Read Chrome on a worker thread, dropping stale results after an opt-out."""
         if self._chrome_scanning or not self._chrome_on():
             return
         self._chrome_scanning = True
+        generation = self._chrome_generation
         version = self._browser_version()
 
         def worker():
             try:
                 found = extensions.find_chrome_extensions(browser_version=version)
-            except Exception:
-                traceback.print_exc()
+                problem = ''
+            except Exception as error:
                 found = []
+                problem = f"Couldn't read Chrome extensions: {extensions.explain(error)}. Choose Look again to retry."
 
             def show():
+                if generation != self._chrome_generation:
+                    return
                 self._chrome_scanning = False
                 self.chrome_found = found
+                if problem:
+                    self.ext_note = problem
                 self._refresh_settings_pages(focus='extensions')
             self.later(show)
         threading.Thread(target=worker, daemon=True, name='lite-chrome-ext').start()
@@ -1363,7 +1452,7 @@ class App:
         if not self.engine.extensions:
             self.add_extension('')  # says why not
             return
-        if not self._chrome_on() or not self.chrome_found:
+        if not self._chrome_on() or not self.chrome_found or self._chrome_adding:
             return
         by_key = {f['key']: f for f in self.chrome_found}
         picked = [by_key[k] for k in dict.fromkeys(keys) if k in by_key]
@@ -1379,21 +1468,29 @@ class App:
             self._extension_note("Couldn't add " + '; '.join(skipped) + '.' if skipped
                                  else 'Those extensions are added already.')
             return
+        self._chrome_adding = True
+        generation = self._chrome_generation
         self._extension_note(f"Adding {len(todo)} extension{'s' if len(todo) != 1 else ''} from Chrome...")
         version = self._browser_version()
 
         def worker():
             copied, failed = [], list(skipped)
             for f in todo:
+                if generation != self._chrome_generation:
+                    break
                 try:
                     copied.append(self.extensions.copy_chrome(f, version))
                 except Exception as e:
                     traceback.print_exc()
                     failed.append(f"{f['name']} ({extensions.explain(e)})")
-            self.later(lambda: self._load_chrome_copies(copied, failed))
+            self.later(lambda: self._load_chrome_copies(copied, failed, generation))
         threading.Thread(target=worker, daemon=True, name='lite-chrome-copy').start()
 
-    def _load_chrome_copies(self, copied: list[dict], failed: list[str]):
+    def _load_chrome_copies(self, copied: list[dict], failed: list[str], generation: int):
+        if generation != self._chrome_generation or not self._chrome_on():
+            for entry in copied:
+                self.extensions.discard(entry['folder'])
+            return
         added: list[str] = []
         left = [len(copied)]
 
@@ -1404,16 +1501,24 @@ class App:
                 added.append(entry['name'])
             left[0] -= 1
             if left[0] == 0:
+                if generation != self._chrome_generation:
+                    return
+                self._chrome_adding = False
                 note = (f"Added {', '.join(added)} - reload a page to see {'it' if len(added) == 1 else 'them'} there."
                         if added else '')
                 if failed:
                     note += (' ' if note else '') + "Couldn't add " + '; '.join(failed) + '.'
                 self._extension_note(note)
         if not copied:
+            self._chrome_adding = False
             self._extension_note("Couldn't add " + '; '.join(failed) + '.')
             return
         for entry in copied:
-            self._load_extension(entry, quiet=True, on_done=lambda err, e=entry: one(e, err))
+            if self.extensions.chrome_entry(entry['chrome_id']):
+                self.extensions.discard(entry['folder'])
+                one(entry, 'already added')
+            else:
+                self._load_extension(entry, quiet=True, on_done=lambda err, e=entry: one(e, err))
 
     # ---- zoom, closed tabs, pinned tabs ------------------------------------
     def zoom_for(self, host: str) -> float:
@@ -1508,8 +1613,8 @@ class App:
             self.refresh_chrome()
         elif key == 'search_suggestions':
             self.settings.set(key, bool(value))
-        elif key == 'chrome_extensions':
-            self.set_chrome_extensions(bool(value))
+        elif key == 'chrome_extensions' and isinstance(value, bool):
+            self.set_chrome_extensions(value)
         elif key == 'password_never' and not value:  # the page can only clear the list, never fill it
             self.settings.set(key, [])
             self._refresh_settings_pages()

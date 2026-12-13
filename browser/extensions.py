@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import struct
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -168,6 +169,8 @@ def describe(folder: str, manifest: dict) -> dict:
     m = re.fullmatch(r'__MSG_(\w+)__', name)
     if m:  # a localized name: look it up in the extension's own messages
         for locale in (manifest.get('default_locale'), 'en', 'en_US'):
+            if not isinstance(locale, str) or not re.fullmatch(r'[a-zA-Z0-9_@-]+', locale):
+                continue
             try:
                 with open(os.path.join(folder, '_locales', str(locale), 'messages.json'), encoding='utf-8-sig') as f:
                     messages = {k.lower(): v for k, v in json.load(f).items()}
@@ -269,11 +272,12 @@ def explain(error: BaseException) -> str:
 CHROME_ROOTS = [  # label, User Data folder under %LOCALAPPDATA%
     ('Chrome', os.path.join('Google', 'Chrome', 'User Data')),
     ('Chrome Beta', os.path.join('Google', 'Chrome Beta', 'User Data')),
+    ('Chrome Dev', os.path.join('Google', 'Chrome Dev', 'User Data')),
     ('Chrome Canary', os.path.join('Google', 'Chrome SxS', 'User Data')),
 ]
 
 
-def unsupported_reason(manifest: dict, browser_version: str = '') -> str:
+def unsupported_reason(manifest: dict, browser_version: str = '', chrome_id: str = '') -> str:
     """Why WebView2 cannot run this, in plain words; '' when it should load."""
     if 'theme' in manifest:
         return 'it is a Chrome theme, and Lite has its own look'
@@ -282,7 +286,22 @@ def unsupported_reason(manifest: dict, browser_version: str = '') -> str:
     mv = manifest.get('manifest_version')
     if mv not in (2, 3):
         return f'it uses manifest version {mv}, which WebView2 does not load'
+    if not isinstance(manifest.get('name'), str) or not manifest['name'].strip():
+        return 'manifest.json has no extension name'
+    if not re.fullmatch(r'[0-9]{1,5}(?:\.[0-9]{1,5}){0,3}', str(manifest.get('version') or '')):
+        return 'manifest.json has an invalid extension version'
+    # WebView2 replaces an existing extension with the same key. Never let a
+    # manifest claim a different installed extension's ID.
+    if chrome_id and 'key' in manifest:
+        try:
+            public_key = base64.b64decode(''.join(manifest['key'].split()), validate=True)
+        except (AttributeError, ValueError, TypeError):
+            return 'the extension key in manifest.json is invalid'
+        if id_of_key(public_key) != chrome_id:
+            return 'the extension key does not match its Chrome ID'
     wanted = str(manifest.get('minimum_chrome_version') or '')
+    if wanted and not re.fullmatch(r'[0-9]{1,5}(?:\.[0-9]{1,5}){0,3}', wanted):
+        return 'manifest.json has an invalid minimum Chrome version'
     if wanted and browser_version and _version(wanted) > _version(browser_version):
         return f'it needs Chrome {wanted} or newer (this WebView2 is {browser_version.split(".")[0]})'
     return ''
@@ -298,6 +317,10 @@ def _profile_names(user_data: str) -> dict[str, str]:
         return {}
 
 
+def _linked(path: str) -> bool:
+    return os.path.islink(path) or os.path.isjunction(path)
+
+
 def _newest_version_folder(ext_dir: str) -> str:
     """The newest <version>_N folder Chrome keeps for one extension; '' when there is none."""
     best, best_v = '', None
@@ -306,10 +329,14 @@ def _newest_version_folder(ext_dir: str) -> str:
     except OSError:
         return ''
     for name in names:
+        match = re.fullmatch(r'([0-9]{1,5}(?:\.[0-9]{1,5}){0,3})(?:_([0-9]+))?', name)
+        if not match:
+            continue
         folder = os.path.join(ext_dir, name)
-        if not os.path.isfile(os.path.join(folder, 'manifest.json')):
-            continue  # Chrome's half-finished update ("Temp") or something else
-        v = _version(name.split('_')[0]) + (int(name.rsplit('_', 1)[1]) if re.fullmatch(r'.+_\d+', name) else 0,)
+        manifest = os.path.join(folder, 'manifest.json')
+        if _linked(folder) or _linked(manifest) or not os.path.isfile(manifest):
+            continue
+        v = (_version(match[1]), int(match[2] or 0))
         if best_v is None or v > best_v:
             best, best_v = folder, v
     return best
@@ -324,15 +351,16 @@ def find_chrome_extensions(local_appdata: str | None = None, browser_version: st
         return out
     for label, root_name in CHROME_ROOTS:
         user_data = os.path.join(base, root_name)
-        if not os.path.isdir(user_data):
+        if not os.path.isdir(user_data) or _linked(user_data):
             continue
         names = _profile_names(user_data)
         for profile in sorted(os.listdir(user_data)):
             ext_root = os.path.join(user_data, profile, 'Extensions')
-            if not os.path.isdir(ext_root):
+            if (_linked(os.path.join(user_data, profile)) or _linked(ext_root)
+                    or not os.path.isdir(ext_root)):
                 continue
             for ext_id in sorted(os.listdir(ext_root)):
-                if not re.fullmatch(r'[a-p]{32}', ext_id):
+                if not ID.fullmatch(ext_id) or _linked(os.path.join(ext_root, ext_id)):
                     continue
                 folder = _newest_version_folder(os.path.join(ext_root, ext_id))
                 if not folder:
@@ -340,7 +368,7 @@ def find_chrome_extensions(local_appdata: str | None = None, browser_version: st
                 try:
                     manifest = _read_manifest(folder)
                     info = describe(folder, manifest)
-                    problem = unsupported_reason(manifest, browser_version)
+                    problem = unsupported_reason(manifest, browser_version, ext_id)
                 except (OSError, ValueError) as e:
                     info, problem = {'name': ext_id, 'version': ''}, explain(e)
                 out.append({'key': f'{label}/{profile}/{ext_id}', 'id': ext_id, 'name': info['name'],
@@ -356,9 +384,10 @@ def _chrome_ignore(top: str):
     top = os.path.realpath(top)
 
     def ignore(src: str, names: list[str]) -> list[str]:
-        if os.path.realpath(src) != top:
-            return []  # deeper folders are the extension's own
-        return [n for n in names if n.startswith('_') and n != '_locales']
+        skipped = [n for n in names if n.startswith('_') and n != '_locales'] if os.path.realpath(src) == top else []
+        if any(_linked(os.path.join(src, n)) for n in names if n not in skipped):
+            raise ValueError('the extension contains a linked file or folder')
+        return skipped
     return ignore
 
 
@@ -437,24 +466,26 @@ class Extensions:
     def copy_chrome(self, found: dict, browser_version: str = '') -> dict:
         """One of find_chrome_extensions()'s results, copied in (Chrome updates its folder in place
         of the old one, and WebView2 drops an extension whose files change or vanish)."""
-        src = found['folder']
+        src, chrome_id = found['folder'], found['id']
+        if (not ID.fullmatch(chrome_id) or os.path.basename(os.path.dirname(src)) != chrome_id
+                or _linked(src) or _linked(os.path.dirname(src)) or _linked(os.path.join(src, 'manifest.json'))):
+            raise ValueError('the Chrome folder changed. Choose Look again')
         manifest = _read_manifest(src)
-        problem = unsupported_reason(manifest, browser_version)
+        problem = unsupported_reason(manifest, browser_version, chrome_id)
         if problem:
             raise ValueError(problem)
-        info = describe(src, manifest)
-        safe_version = re.sub(r'[^\w.]', '_', info['version']) or 'unknown'
-        folder = os.path.join(self.folder, f'chrome-{found["id"]}', f'{safe_version}-{int(time.time() * 1000)}')
-        part = folder + '.part'
-        shutil.rmtree(part, ignore_errors=True)
+        parent = os.path.join(self.folder, f'chrome-{chrome_id}')
+        os.makedirs(parent, exist_ok=True)
+        folder = tempfile.mkdtemp(prefix=f"{manifest['version']}-", dir=parent)
         try:
-            shutil.copytree(src, part, ignore=_chrome_ignore(src))
-            _read_manifest(part)  # the copy is whole
-            os.replace(part, folder)
+            shutil.copytree(src, folder, ignore=_chrome_ignore(src), dirs_exist_ok=True)
+            if _read_manifest(folder) != manifest:
+                raise ValueError('Chrome updated this extension during the copy. Choose Look again')
+            info = describe(folder, manifest)
         except Exception:
-            shutil.rmtree(part, ignore_errors=True)
+            shutil.rmtree(folder, ignore_errors=True)
             raise
-        return dict(info, folder=folder, source='chrome', origin=src, chrome_id=found['id'],
+        return dict(info, folder=folder, source='chrome', origin=src, chrome_id=chrome_id,
                     chrome_from=f'{found.get("browser", "Chrome")} - {found.get("profile", "")}'.rstrip(' -'),
                     has_key='key' in manifest, enabled=True)
 
@@ -469,6 +500,8 @@ class Extensions:
             manifest = _read_manifest(newest)
         except (OSError, ValueError):
             return None
+        if entry.get('has_key') and not manifest.get('key'):
+            raise ValueError('the update has lost its Chrome key')
         if _version(str(manifest.get('version') or '')) <= _version(entry.get('version', '')):
             return None
         found = {'id': entry.get('chrome_id', ''), 'folder': newest}

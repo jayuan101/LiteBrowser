@@ -208,11 +208,11 @@ def write(path, data):
 appdata = os.path.join(tmp, 'LocalAppData')
 user_data = os.path.join(appdata, 'Google', 'Chrome', 'User Data')
 write(os.path.join(user_data, 'Local State'), {'profile': {'info_cache': {'Default': {'name': 'Jay'}, 'Profile 1': {'name': 'Work'}}}})
-good_id, theme_id, app_id, old_id, broken_id = 'b' * 32, 'c' * 32, 'd' * 32, 'e' * 32, 'f' * 32
+good_id, theme_id, app_id, old_id, broken_id = ex.id_of_key(spki), 'c' * 32, 'd' * 32, 'e' * 32, 'f' * 32
 ext_dir = os.path.join(user_data, 'Default', 'Extensions')
 for ver in ('1.0_0', '1.10_0', '1.9_0'):  # 1.10 is the newest, not 1.9
     base = os.path.join(ext_dir, good_id, ver)
-    write(os.path.join(base, 'manifest.json'), {'manifest_version': 3, 'name': 'Good', 'version': ver.split('_')[0], 'key': 'AAAA',
+    write(os.path.join(base, 'manifest.json'), {'manifest_version': 3, 'name': 'Good', 'version': ver.split('_')[0], 'key': base64.b64encode(spki).decode(),
                                                 'action': {'default_popup': 'p.html'}})
     write(os.path.join(base, '_metadata', 'verified_contents.json'), '[]')
     write(os.path.join(base, '_locales', 'en', 'messages.json'), '{}')
@@ -260,11 +260,22 @@ check('chrome: the same extension is recognised as added already', cs.chrome_ent
       and cs.chrome_entry('z' * 32) is None)
 check('chrome: no update while Chrome has nothing newer', cs.chrome_update(cs.items[good_id]) is None)
 newer = os.path.join(ext_dir, good_id, '2.0_0')
-write(os.path.join(newer, 'manifest.json'), {'manifest_version': 3, 'name': 'Good', 'version': '2.0'})
+write(os.path.join(newer, 'manifest.json'), {'manifest_version': 3, 'name': 'Good', 'version': '2.0', 'key': base64.b64encode(spki).decode()})
 upd = cs.chrome_update(cs.items[good_id])
 check("chrome: Chrome's newer version is copied in as an update",
       upd is not None and upd['version'] == '2.0' and upd['origin'] == newer and upd['folder'] != entry['folder']
       and upd['chrome_from'] == 'Chrome - Jay', str(upd))
+
+check('chrome: a key cannot replace an unrelated installed ID',
+      'does not match' in ex.unsupported_reason({'name': 'Wrong key', 'version': '1', 'manifest_version': 3,
+                                                  'key': 'AAAA'}, '140', good_id))
+check('chrome: malformed key and missing name are explained',
+      'invalid' in ex.unsupported_reason({'name': 'Bad key', 'version': '1', 'manifest_version': 3,
+                                          'key': False}, '140', good_id)
+      and 'name' in ex.unsupported_reason({'version': '1', 'manifest_version': 3}))
+write(os.path.join(ext_dir, good_id, '999.tmp', 'manifest.json'), {})
+check('chrome: incomplete directories do not shadow the real version',
+      ex._newest_version_folder(os.path.join(ext_dir, good_id)) == newer)
 
 # ---- plain reasons ---------------------------------------------------------------------
 check('explain: unknown ID', ex.explain(urllib.error.HTTPError('u', 404, 'x', None, None)).startswith('the Chrome Web Store has no'))

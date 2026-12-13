@@ -202,7 +202,9 @@ class Settings(_Store):
     def get(self, key: str, default):
         return self.data.get(key, default)
 
-    def set(self, key: str, value) -> None:
+    def set(self, key: str, value) -> bool:
+        """Return whether this preference made it to disk."""
         self.data[key] = value
         self._dirty = True
         self.save()
+        return not self._dirty
