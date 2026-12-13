@@ -12,4 +12,4 @@ Use `START.cmd` at the workspace root after installing a verified build. The Mic
 
 Validation: URL handling, bookmark identity, and restored-state bounds have Rust tests. A successful build is not interactive acceptance: verify navigation, DPI resize, tab switching, session restore, and WebView2 startup on the intended Windows PC.
 
-Primary implementation references: [Wry WebViewBuilder](https://docs.rs/wry/0.53.5/wry/struct.WebViewBuilder.html), [Wry native example](https://github.com/tauri-apps/wry/blob/dev/examples/simple.rs).
+Primary implementation references: [Wry WebViewBuilder](https://docs.rs/wry/0.58.2/wry/struct.WebViewBuilder.html), [Wry native example](https://github.com/tauri-apps/wry/blob/dev/examples/simple.rs).
