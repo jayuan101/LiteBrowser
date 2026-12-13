@@ -318,6 +318,13 @@ check('chrome extensions: keys are quoted safely in the page', 'data-ckey="Chrom
 check('chrome extensions: an added one says where it was copied from', 'Copied from Chrome - Work' in st_chrome)
 check('chrome extensions: the page sends extchrome / extchromescan', "cmd:'extchrome'" in st_chrome and "cmd:'extchromescan'" in st_chrome)
 
+check('chrome extensions: duplicate profiles count once and bulk add needs confirmation',
+      'Add all (1)' in pages._chrome_section(True, [found[0], dict(found[0], key='Chrome/Work/' + 'b' * 32)])
+      and 'Confirm adding all' in st_chrome)
+check('chrome extensions: switch announces state and install errors are visible above the controls',
+      'aria-checked="true"' in st_chrome and 'aria-checked="false"' in st_default
+      and st_ext.index('id=ext-note') < st_ext.index('id=ext-link'))
+
 key = privacy.new_session_key()
 scripts_ok('fingerprinting script', f'<script>{privacy.fingerprint_js(key)}</script>')
 check('session keys differ between sessions (and private tabs)', key != privacy.new_session_key())
