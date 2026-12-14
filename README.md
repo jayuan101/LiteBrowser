@@ -55,7 +55,8 @@ Chromium engine already installed with Windows) with Brave-style Shields.
   to see the pages that way and jump several at once.
 - **One Lite at a time.** A link opened from another app becomes a new tab in
   the Lite that is already open, instead of a second copy whose cookie
-  clean-up and saved files would fight with the first.
+  clean-up and saved files would fight with the first. Launching Lite again
+  without a link brings your current tab back into view.
 - **Pin tab** (Ctrl+Shift+P or the menu): a pinned tab never sleeps, so a site
   you keep around stays exactly where it is - at the cost of keeping its
   renderer alive (~30 MB per pinned site).

@@ -38,7 +38,7 @@ from .webview2 import (
 )
 
 APP_NAME = 'Lite'
-APP_VERSION = '0.2.17'
+APP_VERSION = '0.2.18'
 
 SEARCH_ENGINES = {  # id -> (name, query URL); Brave is the default, the rest are one click away in Settings
     'brave': ('Brave', 'https://search.brave.com/search?q='),
@@ -307,7 +307,8 @@ class App:
                 return
             taken.append(True)  # even if a tab fails below: a retry would open the others twice
             try:
-                for url in urls or [None]:  # started without a link (Start menu): a new tab
+                # A bare relaunch brings back the page the user was working on.
+                for url in urls:
                     self.new_tab(url)
                 hwnd = int(self.form.Handle.ToInt64())
                 user32 = ctypes.windll.user32
@@ -1890,10 +1891,26 @@ del "%~f0"\r''')
     def _tab(self, tab_id) -> Tab | None:
         return next((t for t in self.tabs if t.id == tab_id), None)
 
-    def new_tab(self, url: str | None, private: bool = False):
-        tab = Tab(self, to_url(url, self.search_url()) if url else None, private)
+    def new_tab(self, url: str | None, private: bool = False, opener=None, opening: str = ''):
+        """opener/opening: a window a page asked for (Tab.opener) and the address it will show."""
+        tab = Tab(self, to_url(url, self.search_url()) if url else None, private, opener=opener)
+        if opening:
+            tab.pending_url, tab.title, tab.loading = opening, opening, True
         self.tabs.append(tab)
         self.select(tab)
+        return tab
+
+    def opening_too_often(self, url: str) -> bool:
+        """True when the same page has asked to open a new tab 4 times in 20 seconds: a sign-in
+        or an extension caught in a loop. Each further copy is refused until it calms down."""
+        now = time.time()
+        key = url.split('?', 1)[0].split('#', 1)[0]
+        recent = self._window_opens = [(k, t) for k, t in getattr(self, '_window_opens', []) if now - t < 20]
+        if sum(1 for k, _ in recent if k == key) >= 4:
+            print('Refused a new tab opening in a loop:', key)
+            return True
+        recent.append((key, now))
+        return False
 
     def select(self, tab: Tab | None):
         if tab is None or tab not in self.tabs:

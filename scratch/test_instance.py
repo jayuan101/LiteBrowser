@@ -75,7 +75,7 @@ check('the first start owns the profile', first == 'owner', first)
 check('a second start hands its links to it', second is None, repr(second))
 check('... at once', took < 2, f'{took:.2f}s')
 check('... and the owner got them in order', received(out) == [['https://a.example/', 'https://b.example/']], str(received(out)))
-check('a start without links still reaches it (a new tab)', instance.claim(data, []) is None and received(out)[-1] == [])
+check('a bare start reaches the owner without adding a URL', instance.claim(data, []) is None and received(out)[-1] == [])
 
 # 2. other profiles are not touched
 other = instance.claim(os.path.join(tmp, 'someone-else'), [])

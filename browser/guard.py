@@ -121,8 +121,6 @@ def check_navigation(url: str) -> Verdict:
         return Verdict('warn', f'Domain looks like it is imitating {brand}')
     if host.rsplit('.', 1)[-1] in RISKY_TLDS:
         return Verdict('warn', f'.{host.rsplit(".", 1)[-1]} domains are commonly abused')
-    if len(url) > 2000:
-        return Verdict('warn', 'Unusually long URL')
     return Verdict('ok')
 
 

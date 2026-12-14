@@ -212,6 +212,21 @@ check('punycode is a warning (can continue), not a hard block',
 check('user@host is a warning, not a hard block', guard.check_navigation('https://google.com@evil.example/').level == 'warn')
 check('javascript: stays blocked', guard.check_navigation('javascript:alert(1)').level == 'block')
 
+# No length warning at all, as in Chrome, Edge and Firefox: sign-ins carry long codes.
+callback = '#code=' + 'A' * 2600 + '&client_info=sample&state=demo%3D&session_state=example'
+for name, address in [
+    ('Microsoft fragment', 'https://timesheet.synechron.com/' + callback),
+    ('Outlook query', 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=x&state=' + 'b' * 3000),
+    ('YouTube/Google query', 'https://accounts.google.com/signin/oauth?continue=' + 'c' * 4000),
+    ('SAML post-back', 'https://example.com/sso?SAMLRequest=' + 'd' * 5000),
+]:
+    check('sign-in URL opens without a length warning: ' + name, guard.check_navigation(address).level == 'ok')
+check('tracking cleanup preserves the exact sign-in response',
+      privacy.strip_tracking('https://timesheet.synechron.com/' + callback) == 'https://timesheet.synechron.com/' + callback)
+check('a very long address opens without a warning', guard.check_navigation('https://example.com/' + 'a' * 5000).level == 'ok')
+check('user@host still warns with a long query',
+      guard.check_navigation('https://user@example.com/?q=' + 'a' * 3000).level == 'warn')
+
 # ---- password filling and saving (autofill.py + the vault's site matching) -----
 js_ok('sign-in page script', autofill.LOGIN_JS)
 tricky = 'p"a\'ss\\word</script>\n\u2028end'
