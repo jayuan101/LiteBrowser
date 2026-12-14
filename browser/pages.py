@@ -125,7 +125,7 @@ box-shadow:0 8px 24px var(--glow)}
 h1{margin:18px 0 8px;font-size:24px;font-weight:600}
 p{margin:8px 0;color:#b8bcc6}.small{font-size:13px;color:#7d838e}
 code{display:block;margin:14px 0;padding:10px 14px;border-radius:10px;background:#0f1115;color:#9ecbff;
-word-break:break-all;font:13px/1.5 Consolas,monospace}
+word-break:break-all;font:13px/1.5 Consolas,monospace;max-height:30vh;overflow:auto}
 .btns{display:flex;gap:10px;margin-top:24px}
 button{height:40px;padding:0 20px;border:0;border-radius:10px;font:inherit;font-size:14px;cursor:pointer}
 .primary{background:#fb542b;color:#fff}.primary:hover{background:#ff6a40}

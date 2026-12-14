@@ -73,10 +73,16 @@ def _stub_response(env, data_url: str):
 class Tab:
     _ids = 0
 
-    def __init__(self, app, url: str | None, private: bool = False, asleep: bool = False, title: str = ''):
+    def __init__(self, app, url: str | None, private: bool = False, asleep: bool = False, title: str = '',
+                 opener=None):
         """asleep: a tab brought back from the last session - it waits with its title and address
-        and only loads the page when you look at it."""
+        and only loads the page when you look at it.
+        opener: (NewWindowRequested args, deferral) when a page opened this tab with window.open or
+        target=_blank. The tab's engine is handed back to WebView2 as the new window, so the page
+        keeps window.opener - which sign-in pop-ups (Google, Microsoft, Apple...) need to return
+        the login to the site that asked for it."""
         Tab._ids += 1
+        self.opener = opener
         self.id = Tab._ids
         self.app = app
         self.private = private
@@ -138,6 +144,7 @@ class Tab:
     # ---- lifecycle -------------------------------------------------------
     def _on_ready(self, sender, args):
         if not args.IsSuccess:
+            self._release_opener()
             WinForms.MessageBox.Show(f'WebView2 failed to start:\n{args.InitializationException}', self.app.name)
             return
         core = self.webview.CoreWebView2
@@ -157,6 +164,7 @@ class Tab:
 
         core.DocumentTitleChanged += self._on_title_changed
         core.NewWindowRequested += self._on_new_window
+        core.WindowCloseRequested += self._on_window_close
         core.DownloadStarting += lambda s2, a: self.app.download_starting(self, a)
         core.FaviconChanged += self._on_favicon_changed
         core.IsDocumentPlayingAudioChanged += self._on_audio_changed
@@ -170,7 +178,9 @@ class Tab:
 
         def start(task):  # first navigation only once the start-up scripts are in place
             asleep, self.restore_asleep = self.restore_asleep, False
-            if asleep and self is not self.app.active:
+            if self.opener is not None:
+                self._adopt_opener()
+            elif asleep and self is not self.app.active:
                 self.rest(self.pending_url)
             elif self.pending_url:
                 self.navigate(self.pending_url)
@@ -184,6 +194,7 @@ class Tab:
             self.scheduler)
 
     def dispose(self):
+        self._release_opener()
         try:
             self.app.content.Controls.Remove(self.webview)
             self.webview.Dispose()
@@ -543,13 +554,43 @@ class Tab:
         core.IsMuted = not core.IsMuted
 
     def _on_new_window(self, sender, args):
-        args.Handled = True
+        url = str(args.Uri)
         if self.host and self.app.blocker.shields_up(self.host) and not args.IsUserInitiated:
+            args.Handled = True
             self.popups += 1  # opened without a click: what Chrome's pop-up blocker stops too
             self.app.stats.add('popups')
             self.app.refresh_chrome(self)
             return
-        self.app.new_tab(str(args.Uri), private=self.private)
+        if self.app.opening_too_often(url):
+            args.Handled = True  # the same page opening again and again: a sign-in or extension loop
+            return
+        # The new tab's engine becomes the window the page asked for (see Tab.opener), so
+        # window.opener, postMessage and window.close() work as they do in Chrome.
+        self.app.new_tab(None, private=self.private, opener=(args, args.GetDeferral()), opening=url)
+
+    def _adopt_opener(self):
+        args, deferral = self.opener
+        self.opener = None
+        try:
+            args.NewWindow = self.webview.CoreWebView2
+            args.Handled = True
+        except Exception as e:  # the opener went away meanwhile: open the address plainly instead
+            print('Could not hand the new tab to its opener:', e)
+            args.Handled = True
+            self.navigate(to_url(str(args.Uri)))
+        finally:
+            deferral.Complete()
+
+    def _release_opener(self):
+        if self.opener is not None:
+            args, deferral = self.opener
+            self.opener = None
+            args.Handled = True
+            deferral.Complete()
+
+    def _on_window_close(self, sender, args):
+        """The page called window.close() - a sign-in pop-up that has finished, for one."""
+        self.app.later(lambda: self.app.close_tab(self))
 
     def _deny(self, url: str):
         """Cancelling in NavigationStarting does not stop WebView2 from sending the page request,

@@ -8,7 +8,7 @@ import json
 import os
 import time
 
-from .webview2 import Drawing, WebView2, WinForms
+from .webview2 import Action, Drawing, WebView2, WinForms
 
 UI_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'ui')
 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND = 33, 2
@@ -32,6 +32,7 @@ class Popup:
         self.hidden_at = 0.0
         self.ready = False
         self._last_view = None
+        self._show_id = 0
 
         f = self.form = WinForms.Form()
         f.FormBorderStyle = getattr(WinForms.FormBorderStyle, 'None')
@@ -40,7 +41,7 @@ class Popup:
         f.BackColor = Drawing.Color.FromArgb(255, 32, 35, 41)
         f.Owner = owner  # always above the browser window, minimizes with it
         if activate:
-            f.Deactivate += lambda s, e: self.hide()
+            f.Deactivate += self._on_deactivate
 
         self.webview = WebView2()
         self.webview.DefaultBackgroundColor = f.BackColor
@@ -89,6 +90,7 @@ class Popup:
     def show(self, view: str, data: dict, anchor, align: str = 'right', width: int = 0) -> None:
         """Open (or refresh) a panel under the button at `anchor`; it appears once it has a size.
         align='left' for buttons at the left end of the toolbar (Back, Forward)."""
+        self._show_id += 1
         self.view, self.data, self.anchor, self.align = view, data, anchor, align
         self.width = width  # device pixels; 0 = as wide as the panel draws itself
         self._post()
@@ -99,13 +101,33 @@ class Popup:
             self.data = data
             self._post()
 
+    @staticmethod
+    def _in_front(form):
+        return WinForms.Form.ActiveForm == form
+
+    def _on_deactivate(self, sender, args):
+        # Hiding the active form inside WM_ACTIVATE interrupts Windows as it
+        # activates the clicked page. It can give a different window focus.
+        if not self.view or self.form.Disposing or not self.form.IsHandleCreated:
+            return
+        show_id = self._show_id
+
+        def dismiss():
+            if self._show_id == show_id and not self.form.IsDisposed and not self._in_front(self.form):
+                self.hide()
+        self.form.BeginInvoke(Action(dismiss))
+
     def hide(self) -> None:
+        # Invalidate even a pending show. A delayed size reply must not reopen
+        # a dismissed panel. Hide() can itself synchronously cause Deactivate.
+        if self.view is None:
+            return
+        view, self.view = self.view, None
         if self.visible:
             self.shown = False
-            self.form.Hide()
             self.hidden_at = time.time()
-            view, self.view = self.view, None
-            self.on_message({'panel': 'hidden', 'view': view})
+            self.form.Hide()
+        self.on_message({'panel': 'hidden', 'view': view})
 
     def just_closed(self, view: str) -> bool:
         """True right after a click outside closed `view` - so clicking its button again only closes it."""
@@ -128,14 +150,18 @@ class Popup:
                 self._post()
         elif kind == 'size':
             self._place(int(msg.get('w', 300)), int(msg.get('h', 200)))
-        elif kind == 'close':
-            self.hide()
-            self.owner.Activate()
-        else:
-            self.on_message(msg)
+        elif self.view is not None:
+            if kind == 'close':
+                self.hide()
+            else:
+                self.on_message(msg)
 
     def _place(self, css_w: int, css_h: int):
         if not self.view or self.anchor is None:
+            return
+        if not self.visible and (not self._in_front(self.owner)
+                                 or self.owner.WindowState == WinForms.FormWindowState.Minimized):
+            self.hide()  # switched away while the panel was rendering
             return
         scale = ctypes.windll.user32.GetDpiForWindow(int(self.owner.Handle.ToInt64())) / 96 or 1
         w, h = int(css_w * scale), int(css_h * scale)
