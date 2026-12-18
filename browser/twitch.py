@@ -210,7 +210,7 @@ _PAGE_JS = r"""
       note = document.createElement('div');
       note.id = 'lite-ad-break';
       note.setAttribute('role', 'status');
-      note.style.cssText = 'position:absolute;left:0;right:0;top:62%%;text-align:center;pointer-events:none;z-index:10';
+      note.style.cssText = 'position:absolute;left:0;right:0;top:74%%;text-align:center;pointer-events:none;z-index:10';
       const text = document.createElement('span');
       text.style.cssText = 'display:inline-block;padding:10px 18px;border-radius:10px;background:rgba(0,0,0,.8);'
         + 'color:#fff;font:600 15px/1.4 "Segoe UI",sans-serif';
