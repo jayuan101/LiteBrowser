@@ -250,6 +250,7 @@ function savePassword(d) {
   const h = `<div class="head"><div class="badge">${I.key}</div><div class="grow">
     <div class="title">${d.update ? 'Update' : 'Save'} password for ${esc(d.host)}?</div>
     <div class="sub">${d.user ? esc(d.user) : 'no username'}</div></div></div>
+    ${d.error ? `<div class="note"><b>Not saved.</b> ${esc(d.error)}. You can try again.</div>` : ''}
     <div class="note">Encrypted to this Windows account. Lite fills it in only on <b>${esc(d.host)}</b>, when you pick it from the key button.</div>
     <div class="btns"><span class="b" id="never">Never for this site</span><span class="b primary" id="save">${d.update ? 'Update' : 'Save'}</span></div>`;
   root(h, '');
@@ -261,10 +262,12 @@ function logins(d) {
   let h = `<div class="head"><div class="badge">${I.key}</div><div class="grow">
     <div class="title">${esc(d.host)}</div><div class="sub">Pick a login to fill it in</div></div></div><div class="card">`;
   if (!d.users.length) h += '<div class="empty">No saved passwords for this site.</div>';
-  for (const [i, u] of d.users.entries()) h += `<div class="item" data-i="${i}">${I.key}<span class="t">${esc(u || 'no username')}</span></div>`;
-  h += '</div><div class="note"><span class="link" id="manage">Manage passwords</span></div>';
+  for (const [i, u] of d.users.entries()) h += `<div class="item" data-i="${i}">${I.key}<span class="t">${esc(u.user || 'no username')}</span>${u.locked ? '<span class="k">username only</span>' : ''}</div>`;
+  h += '</div>';
+  if (d.users.some((u) => u.locked)) h += '<div class="note"><b>Windows can no longer open a saved password here.</b> Pick the login, type the password and sign in: Lite offers to save it again.</div>';
+  h += '<div class="note"><span class="link" id="manage">Manage passwords</span></div>';
   root(h, '');
-  for (const el of document.querySelectorAll('[data-i]')) el.addEventListener('click', () => post({panel: 'fill', user: d.users[Number(el.dataset.i)]}));
+  for (const el of document.querySelectorAll('[data-i]')) el.addEventListener('click', () => post({panel: 'fill', user: d.users[Number(el.dataset.i)].user}));
   document.getElementById('manage').addEventListener('click', () => post({panel: 'menu', item: 'passwords'}));
 }
 

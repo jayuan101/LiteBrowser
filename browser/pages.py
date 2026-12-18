@@ -180,6 +180,8 @@ input.q:focus{border-color:var(--accent)}
 .row .act{flex:none;color:#9aa0ab;font-size:12.5px;border:1px solid #2b2f37;border-radius:8px;padding:5px 10px;cursor:pointer}
 .row .act:hover{color:#fff;border-color:var(--accent)}
 .note{color:#6c727d;font-size:12.5px;margin:0 0 12px}
+.warn{border:1px solid #ffb02055;background:#ffb02014;border-radius:10px;padding:11px 14px;margin:0 0 10px;font-size:13px;line-height:1.5}
+.row .locked{flex:none;color:#ffb020;font-size:12.5px}
 .empty{color:#6c727d;text-align:center;padding:40px 0}
 .danger{margin-top:18px;background:transparent;border:1px solid #4a2626;color:#ff8b8b;border-radius:9px;
 padding:8px 16px;font:inherit;font-size:13px;cursor:pointer}
@@ -207,13 +209,20 @@ def library_html(bookmarks: list[dict], history: list[dict], view: str = 'histor
         items = ''.join(
             f"""<div class=row data-u={_js_str(e['url'])} data-u2={_js_str(e['user'])}><div class=t data-open=1>
 <div>{escape(_host_of(e['url']) or e['url'])}</div><small>{escape(e['user'] or 'no username')}</small></div>
-<span class=act data-a=copyuser>Copy user</span><span class=act data-a=copypass>Copy password</span>
+<span class=act data-a=copyuser>Copy user</span>{'<span class=locked>Sign in again to save</span>' if e.get('locked')
+    else '<span class=act data-a=copypass>Copy password</span>'}
 <span class=x title=Delete>&#10005;</span></div>"""
             for e in rows)
         if not rows:
             items = ('<div class=empty>No saved passwords yet. Sign in to a site and Lite offers to save the '
                      'password, or export a CSV from your old browser (Chrome, Edge and Firefox all have '
                      '"Export passwords" in their password manager) and bring them in with Import.</div>')
+        locked = sum(bool(e.get('locked')) for e in rows)
+        if locked:
+            items = (f'<div class=warn><b>{locked} of {len(rows)} saved passwords cannot be opened any more.</b> '
+                     'Windows lost the key they were locked with, as it can after a power cut. Open the site, '
+                     'pick the login from the key button (it fills in the username), type the password and sign in: '
+                     'Lite offers to save it again. Importing a CSV replaces them too.</div>') + items
         extra = (f'<button class=act id=importp>Import from CSV</button>'
                  f'<span class=note>Locked to this Windows account; Lite never sends a password anywhere. '
                  f'On a sign-in page, the key button in the address bar fills one in.</span>')

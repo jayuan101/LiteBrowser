@@ -7,6 +7,10 @@ the clipboard, and filling it into its own site when you pick it from the key
 button (autofill.py). They come from signing in - Lite offers to save what you
 typed - or from the CSV export file of another browser: Chrome, Edge and
 Firefox all have "Export passwords" in their password managers.
+
+Windows can lose the key it locked a password with (after a power cut, or a password
+reset). Such a login is "locked": its username still works, and signing in once or
+importing it again stores a fresh copy over it.
 """
 import base64
 import csv
@@ -100,8 +104,15 @@ class Passwords:
             if isinstance(loaded, list):
                 self.rows = [r for r in loaded
                              if isinstance(r, dict) and all(isinstance(r.get(k), str) for k in ('url', 'user', 'pw'))]
-        except (OSError, ValueError):
-            self.rows = []
+        except FileNotFoundError:
+            pass
+        except ValueError:  # cut off by a power loss, say: set it aside, or the next save would wipe it
+            try:
+                os.replace(path, path + '.damaged')
+            except OSError:
+                pass
+        except OSError:
+            pass
         self._sites = None  # the site of every row, worked out once: the toolbar asks on every redraw
 
     def _save(self) -> None:
@@ -109,6 +120,8 @@ class Passwords:
         tmp = self.path + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(self.rows, f)
+            f.flush()
+            os.fsync(f.fileno())  # on the disk before it takes the old file's place: a power cut loses neither
         os.replace(tmp, self.path)
 
     def _rows_for(self, page_url: str) -> list[dict]:
@@ -120,24 +133,67 @@ class Passwords:
     def logins_for(self, page_url: str) -> list[dict]:
         """The saved logins of the page's site, one per username: [{'url', 'user'}], without secrets."""
         seen, out = set(), []
-        for r in self._rows_for(page_url):
+        for r in self._openable_first(self._rows_for(page_url)):
             if r['user'] not in seen:
                 seen.add(r['user'])
                 out.append({'url': r['url'], 'user': r['user']})
         return out
+
+    @staticmethod
+    def _locked(row: dict) -> bool:
+        try:
+            _unprotect(row['pw'])
+            return False
+        except (OSError, ValueError):
+            return True
+
+    def _openable_first(self, rows: list[dict]) -> list[dict]:
+        """A site saved twice (with and without www.) can have one locked copy: use the other."""
+        return sorted(rows, key=self._locked) if len(rows) > 1 else rows
+
+    def locked(self, url: str, user: str) -> bool:
+        """Is this login there, with a password Windows can no longer open?"""
+        rows = [r for r in self.rows if r['url'] == url and r['user'] == user]
+        return bool(rows) and all(self._locked(r) for r in rows)
+
+    def user_for(self, page_url: str, user: str, pw: str) -> str:
+        """The username a sign-in belongs to, when the page did not show one: the saved login with this
+        password, or the site's only login. Otherwise it would be saved again, as 'no username'."""
+        if user:
+            return user
+        named = [r for r in self._rows_for(page_url) if r['user']]
+        for r in named:
+            try:
+                if _unprotect(r['pw']) == pw:
+                    return r['user']
+            except (OSError, ValueError):
+                pass
+        names = {r['user'] for r in named}
+        return names.pop() if len(names) == 1 else ''
+
+    def _saved(self, page_url: str, user: str, pw: str) -> list[dict]:
+        """The rows this sign-in is about. A row without a username that is locked, or has the same
+        password, is the same login: it gets its username now."""
+        rows = self._rows_for(page_url)
+        found = [r for r in rows if r['user'] == user]
+        if found or not user:
+            return found
+        blank = [r for r in rows if not r['user']]
+        return [r for r in blank if self._locked(r) or _unprotect(r['pw']) == pw]
 
     def has_logins(self, page_url: str) -> bool:
         return bool(self._rows_for(page_url))
 
     def status(self, page_url: str, user: str, pw: str) -> str:
         """'same' when this login is saved already, 'changed' when its password is not the saved one, else 'new'."""
-        for r in self._rows_for(page_url):
-            if r['user'] == user:
-                try:
-                    return 'same' if _unprotect(r['pw']) == pw else 'changed'
-                except (OSError, ValueError):
+        rows = self._saved(page_url, user, pw)
+        for r in rows:
+            try:
+                if r['user'] != user or _unprotect(r['pw']) != pw:
                     return 'changed'
-        return 'new'
+            except (OSError, ValueError):
+                return 'changed'
+        return 'same' if rows else 'new'
 
     def remember(self, page_url: str, user: str, pw: str) -> bool:
         """Save a login typed on a page: the new password of a saved one, or a new row for its site."""
@@ -145,9 +201,9 @@ class Passwords:
         if not site or not pw:
             return False
         secret = _protect(pw)
-        rows = [r for r in self._rows_for(page_url) if r['user'] == user]
+        rows = self._saved(page_url, user, pw)
         for r in rows:
-            r['pw'] = secret
+            r['user'], r['pw'] = user, secret
         if not rows:
             scheme, _, port = site
             host = (urlsplit(page_url).hostname or '').lower()
@@ -160,7 +216,7 @@ class Passwords:
 
     def items(self) -> list[dict]:
         """Rows without their secrets: what the passwords page shows."""
-        return [{'url': r['url'], 'user': r['user']} for r in self.rows]
+        return [{'url': r['url'], 'user': r['user'], 'locked': self._locked(r)} for r in self.rows]
 
     def count(self) -> int:
         return len(self.rows)
@@ -175,8 +231,13 @@ class Passwords:
         url, user = url.strip(), user.strip()
         if not url.startswith(('http://', 'https://')) or not pw:
             return False
-        if any(r['url'] == url and r['user'] == user for r in self.rows):
-            return False
+        saved = next((r for r in self.rows if r['url'] == url and r['user'] == user), None)
+        if saved:
+            if not self._locked(saved):
+                return False
+            saved['pw'] = _protect(pw)  # the saved copy cannot be opened any more: this one replaces it
+            self._save()
+            return True
         self.rows.append({'url': url, 'user': user, 'pw': _protect(pw)})
         self._save()  # also forgets the cached sites
         return True
