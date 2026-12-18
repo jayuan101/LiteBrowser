@@ -8,8 +8,8 @@ Twitch's embedded or pop-out player sees it - which usually has no ads - and pla
 until the break is over. The backup must match the stream being played (same height and
 frame rate). If no copy without ads matches (most pre-rolls now), Lite cuts the ad clips
 out of the playlist: the player gets no new video, waits out the break (blank before a
-stream, its last frame in the middle of one), then carries on with the stream - no ad, and no rendition switch for the decoder to
-choke on. If the video element ever fails to decode while Lite is swapping, the page tells
+stream, its last frame in the middle of one) with a short message over it, then carries on with the
+stream - no ad, and no rendition switch for the decoder to choke on. If the video element ever fails to decode while Lite is swapping, the page tells
 the worker to stop swapping (Twitch's Error #3000 / #4000); from then on breaks are cut.
 
 The wrapped Worker is a Proxy of the real one, so to the page it still reads as native
@@ -178,7 +178,10 @@ _WORKER_JS = r"""
     const before = last, list = clean || cut(text);
     if (clean) last = clean;
     // Nothing new to play: without a pause here the player asks again some 50 times a second.
-    else if (list === before || !list.includes('#EXTINF')) await new Promise((r) => setTimeout(r, 1000));
+    else if (list === before || !list.includes('#EXTINF')) {
+      tell('wait');
+      await new Promise((r) => setTimeout(r, 1000));
+    }
     return answer(list);
   };
 })
@@ -193,10 +196,47 @@ _PAGE_JS = r"""
   const post = (m) => { try { if (webview) webview.postMessage(m); } catch (e) {} };
   const channel = 'lite-twitch-' + Math.random().toString(36).slice(2);
   let page = null, swapping = false, lastSwap = 0;
+  // "Ad break" over the player while Lite waits one out, or it looks broken. The worker says 'wait'
+  // every few seconds while it has only ads to offer; the message shows once the picture has really
+  // stopped (the player first plays what it had buffered) and goes when it moves again.
+  const GRACE = 10000;  // after the last 'wait': time for the stream to start, then give up on it
+  let note = null, timer = 0, waitAt = 0, since = 0, video = null, time = -1, movedAt = 0;
+  const unshow = () => { if (note) note.remove(); note = null; since = 0; };
+  const show = (v) => {
+    const box = v.parentElement;
+    if (!box) return;
+    if (!since) since = Date.now();
+    if (!note) {
+      note = document.createElement('div');
+      note.id = 'lite-ad-break';
+      note.setAttribute('role', 'status');
+      note.style.cssText = 'position:absolute;left:0;right:0;top:62%%;text-align:center;pointer-events:none;z-index:10';
+      const text = document.createElement('span');
+      text.style.cssText = 'display:inline-block;padding:10px 18px;border-radius:10px;background:rgba(0,0,0,.8);'
+        + 'color:#fff;font:600 15px/1.4 "Segoe UI",sans-serif';
+      note.appendChild(text);
+    }
+    if (note.parentElement !== box) box.appendChild(note);
+    const s = Math.floor((Date.now() - since) / 1000);
+    note.firstChild.textContent = 'Ad break, waiting for the stream (' + Math.floor(s / 60) + ':' + String(s %% 60).padStart(2, '0') + ')';
+  };
+  const look = () => {
+    const now = Date.now();
+    if (now - waitAt > GRACE) { clearInterval(timer); timer = 0; video = null; unshow(); return; }
+    const area = (v) => v.clientWidth * v.clientHeight;
+    const v = [...document.querySelectorAll('video')].sort((a, b) => area(b) - area(a))[0];
+    if (!v || !area(v)) { unshow(); return; }
+    if (v !== video) { video = v; time = v.currentTime; movedAt = now; }
+    if (v.currentTime !== time) { time = v.currentTime; movedAt = now; unshow(); return; }
+    if (v.paused && v.readyState > 2) { unshow(); return; }  // you paused it: there is video to play
+    if (now - movedAt >= 1000) show(v);
+  };
+  const waiting = () => { waitAt = Date.now(); if (!timer) timer = setInterval(look, 500); };
   try {
     page = new BroadcastChannel(channel);
     page.onmessage = (e) => {
       if (e.data === 'ad') post({lite: 'twitchad'});
+      else if (e.data === 'wait') waiting();
       else if (e.data === 'swap') swapping = true;
       else if (e.data === 'cut' || e.data === 'end') { if (swapping) lastSwap = Date.now(); swapping = false; }
       else if (e.data && e.data.debug) post({lite: 'twitchad', debug: String(e.data.debug).slice(0, 600)});

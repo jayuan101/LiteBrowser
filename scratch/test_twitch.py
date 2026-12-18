@@ -130,7 +130,9 @@ if 'error' not in out:
           out['starting'].count(',live') == 2 and 'ad3.ts' not in out['starting']
           and '#EXT-X-MEDIA-SEQUENCE:100' in out['starting'], out['starting'])
     check('the page hears about the break once, how it was handled, and its end',
-          out['told'] == ['ad', 'swap', 'cut', 'end'], str(out['told']))
+          [t for t in out['told'] if t != 'wait'] == ['ad', 'swap', 'cut', 'end'], str(out['told']))
+    check('... and that Lite is waiting, each time there are only ads to offer (the page shows a message)',
+          out['told'].count('wait') == 2 and out['told'].index('wait') > out['told'].index('cut'), str(out['told']))
     check('after the page says stop (a video error), the ad is cut even though a clean copy exists',
           'ad1.ts' not in out['afterStop'] and 'live3.ts' in out['afterStop'] and 'live7.ts' not in out['afterStop'], out['afterStop'])
     check('other sites\' playlists are left alone', out['other'] == 404)
