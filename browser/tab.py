@@ -221,6 +221,8 @@ class Tab:
         self.webview.CoreWebView2.NavigateToString(html)
 
     def show_new_tab(self):
+        if self.webview.CoreWebView2 is None:  # not ready yet (an update was found first): _on_ready shows it
+            return
         self.app.stats.save()
         self.url = ''
         self.showing_block_page = False
