@@ -8,10 +8,10 @@ Chromium engine already installed with Windows) with Brave-style Shields.
 - **No ads.** Runs the same blocking engine Brave uses (adblock-rust) with the
   nine filter lists uBlock Origin enables by default. Lists download and update
   themselves. YouTube plays without video ads. Twitch stitches its video ads into
-  the stream itself, where no list can reach them: during an ad break Lite plays
-  the same stream as Twitch's embedded player gets it, without the ads, or - when
-  every copy has them, as with most pre-rolls - cuts the ad clips out, and the
-  video waits out the break instead of showing it.
+  the stream itself, where no list can reach them: when a break starts, Lite plays
+  on from a spare copy of the stream, the one Twitch's embedded player gets. If
+  the spare has an ad too, as with many pre-rolls, Lite cuts the ad clips out and
+  the video waits out the break instead of showing it.
 - **Shields panel** per site: on/off switch, counts, and what was blocked on the
   page. One click turns Shields off for a site that misbehaves.
 - **Privacy.** Tracking codes such as `fbclid` are stripped from links, every

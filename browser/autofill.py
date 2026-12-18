@@ -100,7 +100,8 @@ _FILL_JS = r"""
   const pw = pws.includes(document.activeElement) ? document.activeElement : (pws[0] || null);
   const u = userFor(pw);
   if (u && user) put(u, user);
-  if (pw) put(pw, password);
+  if (pw && password) put(pw, password);
+  else if (pw) pw.focus();  // only the username is known: you type the rest
   return u || pw ? 'filled' : 'no fields';
 })()
 """
@@ -131,5 +132,6 @@ def site_host(url: str) -> str:
 
 
 def fill_js(page_origin: str, user: str, password: str) -> str:
-    """The script that types one login into the page - and does nothing unless the page is page_origin."""
+    """The script that types one login into the page - and does nothing unless the page is page_origin.
+    Without a password (Windows can no longer open it) only the username goes in."""
     return _FILL_JS % {'origin': json.dumps(page_origin), 'user': json.dumps(user), 'password': json.dumps(password)}

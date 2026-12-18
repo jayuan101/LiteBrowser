@@ -2,15 +2,18 @@
 
 Twitch stitches its ads into the stream itself: the playlist the player downloads every
 two seconds lists ad clips from the same servers as the stream, so there is no ad server
-to block. TWITCH_JS runs in twitch.tv pages (with Shields up) and wraps the player's
-worker. When a playlist has ad clips, the worker quietly fetches the same stream as
-Twitch's embedded or pop-out player sees it - which usually has no ads - and plays that
-until the break is over. The backup must match the stream being played (same height and
-frame rate). If no copy without ads matches (most pre-rolls now), Lite cuts the ad clips
-out of the playlist: the player gets no new video, waits out the break (blank before a
-stream, its last frame in the middle of one) with a short message over it, then carries on with the
-stream - no ad, and no rendition switch for the decoder to choke on. If the video element ever fails to decode while Lite is swapping, the page tells
-the worker to stop swapping (Twitch's Error #3000 / #4000); from then on breaks are cut.
+to block. TWITCH_JS runs in twitch.tv pages (with Shields up) and wraps the player's worker.
+
+The worker keeps a spare copy of the stream ready, the one Twitch's embedded player gets.
+When a break starts, the spare's clips go where the ad clips are, so the stream plays on.
+The spare must match the stream being played (same height and frame rate), and it must not
+have the ad itself: for that the page asks for the stream without its device id (_FETCH_JS).
+
+Sometimes the spare has an ad too, mostly when a channel is opened. Then Lite cuts the ad
+clips out: the player gets no new video and waits (blank before a stream, its last frame in
+the middle of one) with a short message over it, then carries on with the stream. If the
+video ever fails to decode while the spare plays, the page tells the worker to stop using it
+(Twitch's Error #3000 / #4000); from then on breaks are cut.
 
 The wrapped Worker is a Proxy of the real one, so to the page it still reads as native
 code: Twitch's bot check at sign-in must not see a tampered browser. It shares one toString
@@ -27,10 +30,23 @@ _WORKER_JS = r"""
 ((cfg) => {
   const realFetch = self.fetch.bind(self);
   const AD = 'stitched';  // CLASS="twitch-stitched-ad" / ID="stitched-ad-..." mark the ad clips
-  const TYPES = ['embed', 'popout', 'autoplay'];  // players that often get the stream without ads
   const streams = new Map();  // media playlist URL -> {channel, usher, height, fps}
-  const backups = new Map();  // channel|type -> {at, variants}
-  let inAd = false, mode = '', off = false;  // off: the page saw a video error - cut, never swap
+  let off = false;  // the page saw a video error - cut, never swap
+  // One worker can play two viewings at once: during a break Twitch's page opens a small second player.
+  // Each has its own clip numbers, so each has its own state here; mixed up, the big one froze for good.
+  const views = new Map();  // master playlist URL -> its viewing
+  const view = (usher) => {
+    if (!views.has(usher)) {
+      views.set(usher, {
+        last: '',  // the last playlist with stream clips this player was given
+        inAd: false, mode: '',
+        placed: new Map(),  // clip number -> when the spare clip put there was filmed
+        kept: new Map(),  // playlist URL|clip number -> that clip
+      });
+      if (views.size > 6) views.delete(views.keys().next().value);
+    }
+    return views.get(usher);
+  };
   let bc = null;
   try {
     bc = new BroadcastChannel(cfg.channel);
@@ -63,8 +79,7 @@ _WORKER_JS = r"""
   // - it starts again only once READY clips are there: with a single one it ran dry and froze;
   // - clips are numbered from #EXT-X-MEDIA-SEQUENCE, so dropping the first ones moves that number on.
   const READY = 3;
-  let last = '';  // the last playlist with stream clips this player was given
-  const cut = (text) => {
+  const parse = (text) => {
     const head = [], clips = [];
     let tags = [], map = '';
     for (const raw of text.split('\n')) {
@@ -75,26 +90,96 @@ _WORKER_JS = r"""
       else if (l.startsWith('#')) head.push(l);
       else { clips.push({live: tags.some((t) => /^#EXTINF.*,live$/.test(t)), tags, map, url: l}); tags = []; }
     }
-    const lastAd = clips.map((c) => c.live).lastIndexOf(false), firstAd = clips.findIndex((c) => !c.live);
-    let from = lastAd + 1;  // the stream is back: go on from there
-    let keep = clips.slice(from);
-    if (from && keep.length < READY) keep = [];
-    if (!keep.length && firstAd > 0) { from = 0; keep = clips.slice(0, firstAd); }  // the break is just starting
-    if (!keep.length && last) return last;
-    const gone = keep.length ? clips.slice(0, from) : [];
-    const breaks = gone.reduce((n, c) => n + c.tags.filter((t) => t === '#EXT-X-DISCONTINUITY').length, 0);
-    const out = head.map((l) => l.replace(/^(#EXT-X-MEDIA-SEQUENCE:)(\d+)/, (m, t, n) => t + (Number(n) + gone.length))
-      .replace(/^(#EXT-X-DISCONTINUITY-SEQUENCE:)(\d+)/, (m, t, n) => t + (Number(n) + breaks)));
-    if (gone.length && !keep[0].tags.includes('#EXT-X-DISCONTINUITY')) keep[0].tags.unshift('#EXT-X-DISCONTINUITY');
-    map = '';
-    for (const c of keep) {  // the MAP goes after the DISCONTINUITY, as Twitch sends it: before it, the video froze
+    return {head, clips};
+  };
+  const write = (head, clips) => {
+    const out = [...head];
+    let map = '';
+    for (const c of clips) {  // the MAP goes after the DISCONTINUITY, as Twitch sends it: before it, the video froze
       const start = c.tags.filter((t) => t === '#EXT-X-DISCONTINUITY');
       out.push(...start);
       if (c.map !== map || (start.length && c.map)) { map = c.map; out.push(map); }
       out.push(...c.tags.filter((t) => t !== '#EXT-X-DISCONTINUITY'), c.url);
     }
-    const list = out.join('\n') + '\n';
-    if (keep.length) last = list;
+    return out.join('\n') + '\n';
+  };
+  const cut = (text, me) => {
+    const {head, clips} = parse(text);
+    const lastAd = clips.map((c) => c.live).lastIndexOf(false), firstAd = clips.findIndex((c) => !c.live);
+    let from = lastAd + 1;  // the stream is back: go on from there
+    let keep = clips.slice(from);
+    if (from && keep.length < READY) keep = [];
+    if (!keep.length && firstAd > 0) { from = 0; keep = clips.slice(0, firstAd); }  // the break is just starting
+    if (!keep.length && me.last) return me.last;
+    const gone = keep.length ? clips.slice(0, from) : [];
+    const breaks = gone.reduce((n, c) => n + c.tags.filter((t) => t === '#EXT-X-DISCONTINUITY').length, 0);
+    const out = head.map((l) => l.replace(/^(#EXT-X-MEDIA-SEQUENCE:)(\d+)/, (m, t, n) => t + (Number(n) + gone.length))
+      .replace(/^(#EXT-X-DISCONTINUITY-SEQUENCE:)(\d+)/, (m, t, n) => t + (Number(n) + breaks)));
+    if (gone.length && !keep[0].tags.includes('#EXT-X-DISCONTINUITY')) keep[0].tags.unshift('#EXT-X-DISCONTINUITY');
+    const list = write(out, keep);
+    if (keep.length) me.last = list;
+    return list;
+  };
+
+  // Put the clips of the spare copy where the ad clips are, one for one. The list keeps Twitch's own clip
+  // numbers, so for the player a break is only a new section at its start and another at its end.
+  const when = (c) => Date.parse((c.tags.find((t) => t.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) || '').slice(25)) || 0;
+  const tail = (text) => {  // the stream clips after the last ad
+    const clips = parse(text).clips;
+    return clips.slice(clips.map((c) => c.live).lastIndexOf(false) + 1);
+  };
+  const fill = (text, copy, url, {placed, kept}) => {
+    const {head, clips} = parse(text), spare = tail(copy);
+    const first = Number((text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1] || 0);
+    for (const n of placed.keys()) if (n < first) placed.delete(n);
+    for (const [k, v] of kept) if (v.n < first) kept.delete(k);
+    const at = (n) => {
+      const key = url + '|' + n, t = placed.get(n);
+      if (t && !kept.has(key)) {
+        const c = spare.find((s) => Math.abs(when(s) - t) < 1000);
+        if (c) kept.set(key, {n, c});
+      }
+      return t && kept.has(key) ? kept.get(key).c : null;
+    };
+    const slots = clips.map((c, i) => c.live ? c : at(first + i));
+    // Fill the open places at the end of the break, up to the stream's own clips if it is back already.
+    const back = tail(text), stop = slots.length - back.length, until = back.length ? when(back[0]) - 500 : Infinity;
+    let from = stop;
+    while (from && !slots[from - 1]) from--;
+    if (from || back.length < READY) {
+      const t = from ? when(slots[from - 1]) : 0;
+      let next = spare.filter((c) => when(c) > t + 500 && when(c) < until);
+      if (!from) next = next.slice(-stop);
+      // Far behind (the copy had an ad of its own): go on at the newest clips instead.
+      if (stop - from > next.length + 2) from = stop - next.length;
+      for (let i = from; i < stop && i - from < next.length; i++) {
+        placed.set(first + i, when(next[i - from]));
+        slots[i] = at(first + i);
+      }
+    }
+    // The newest run of clips without an open place in it: the ones after it are not ready yet.
+    let end = slots.length, start = 0;
+    for (; end; end = start) {
+      while (end && !slots[end - 1]) end--;
+      start = slots.slice(0, end).lastIndexOf(null) + 1;
+      if (end - start >= READY) break;
+    }
+    if (!end) return null;
+    const out = [];
+    for (let i = start; i < end; i++) {
+      const c = slots[i], tags = c.tags.filter((t) => t !== '#EXT-X-DISCONTINUITY');
+      const fresh = i > start ? clips[i].live !== clips[i - 1].live : start > 0;
+      if (fresh || (clips[i].live && tags.length !== c.tags.length)) tags.unshift('#EXT-X-DISCONTINUITY');
+      out.push({...c, tags});
+    }
+    let list = write(head.map((l) => l.replace(/^(#EXT-X-MEDIA-SEQUENCE:)\d+/, (m, t) => t + (first + start))), out);
+    // The clips about to come, which a low-latency player fetches ahead: without them it stops for a moment.
+    if (end === slots.length) {
+      const last = clips[end - 1].live, newest = when(slots[end - 1]) === when(spare[spare.length - 1]);
+      // After a live clip they are the stream's own, unless the break is only starting: then they are ads.
+      const next = last ? (clips.some((c) => !c.live) ? text : '') : newest ? copy : '';
+      list += next.split('\n').filter((l) => l.startsWith('#EXT-X-TWITCH-PREFETCH')).map((l) => l.trim() + '\n').join('');
+    }
     return list;
   };
 
@@ -110,43 +195,47 @@ _WORKER_JS = r"""
     return t && t.value && t.signature ? t : null;
   };
 
-  let retryAt = 0;  // every copy had ads: look again in a few seconds, not on every playlist refresh
+  // The spare copy: the same stream as Twitch's embedded player gets it. Breaks in the middle of a stream
+  // are not in it, but like any new viewing it may open with an ad of its own. So it is opened as soon as
+  // the stream is, and asked for now and then: by the time of a break that ad is long over.
+  // (2026-12-18, 12 channels: clean through 6 of 6 breaks; the popout and autoplay copies had all 6.)
+  let spare = null;  // {channel, list: variants}
+  let askAt = 0;
   const backup = async (info) => {
-    if (Date.now() < retryAt) return null;
-    const found = await tryBackups(info);
-    if (!found) retryAt = Date.now() + 8000;
-    return found;
-  };
-  const tryBackups = async (info) => {
-    for (const type of TYPES) {
-      const key = info.channel + '|' + type;
-      try {
-        let b = backups.get(key);
-        if (!b || Date.now() - b.at > 5 * 60 * 1000) {
-          const t = await token(info.channel, type);
-          if (!t) { debug('no token', type); continue; }
-          const u = new URL(info.usher);
-          u.searchParams.set('sig', t.signature);
-          u.searchParams.set('token', t.value);
-          const r = await realFetch(u.href);
-          if (!r.ok) { debug('usher', r.status, type); continue; }
-          b = {at: Date.now(), variants: variants(await r.text(), u.href)};
-          backups.set(key, b);
-        }
-        const v = pick(b.variants, info);
-        if (!v) { debug('no matching variant', type, info.height, info.fps); continue; }
-        const r = await realFetch(v.url);
-        const text = r.ok ? await r.text() : '';
-        if (text.startsWith('#EXTM3U') && !text.includes(AD)) { debug('backup', type, v.height); return text; }
-        debug('backup has ads too', type, r.status);
-      } catch (e) { debug('backup failed', type, e); }
-    }
+    askAt = Date.now() + 8000;
+    try {
+      if (!spare || spare.channel !== info.channel) {
+        const t = await token(info.channel, 'embed');
+        if (!t) { debug('no token'); return null; }
+        const u = new URL(info.usher);
+        u.searchParams.delete('play_session_id');  // a viewing of its own
+        u.searchParams.set('sig', t.signature);
+        u.searchParams.set('token', t.value);
+        const r = await realFetch(u.href);
+        if (!r.ok) { debug('usher', r.status); return null; }
+        spare = {channel: info.channel, list: variants(await r.text(), u.href)};
+      }
+      const v = pick(spare.list, info);
+      if (!v) { debug('no matching variant', info.height, info.fps); return null; }
+      const r = await realFetch(v.url);
+      if (!r.ok) { debug('spare copy ran out', r.status); spare = null; return null; }
+      const text = await r.text();
+      if (text.startsWith('#EXTM3U') && tail(text).length >= READY) { debug('spare', v.height); return text; }
+      debug('spare has ads');
+    } catch (e) { debug('spare failed', e); }
     return null;
+  };
+
+  const mini = (url) => {
+    try { return JSON.parse(new URL(url).searchParams.get('token')).player_type === 'picture-by-picture'; } catch (e) { return false; }
   };
 
   self.fetch = async function (input, init) {
     const url = typeof input === 'string' ? input : (input && input.url) || String(input);
     if (!/\.m3u8(\?|$)/.test(url) || !/\.ttvnw\.net\//.test(url)) return realFetch(input, init);
+    // Twitch's page opens a small second player seconds before a break, to show the stream beside the
+    // ad. With the stream still playing nobody needs it, and it is one more viewing for Twitch to count.
+    if (!off && url.includes('usher.ttvnw.net') && mini(url)) { debug('mini player refused'); return new Response('', {status: 404}); }
     const response = await realFetch(input, init);
     if (!response.ok) return response;
     const text = await response.text();
@@ -156,7 +245,7 @@ _WORKER_JS = r"""
     const answer = (body) => new Response(body, {status: response.status, statusText: response.statusText, headers});
     const master = url.match(/usher\.ttvnw\.net\/api\/(?:v\d+\/)?channel\/hls\/([^/?]+)\.m3u8/);
     if (master) {
-      last = '';
+      views.delete(url);
       for (const v of variants(text, url)) {
         streams.set(v.url, {channel: decodeURIComponent(master[1]).toLowerCase(), usher: url, height: v.height, fps: v.fps});
       }
@@ -164,19 +253,22 @@ _WORKER_JS = r"""
       return answer(text);
     }
     if (cfg.debug && !self.__liteSeen) { self.__liteSeen = true; debug('media', url.slice(0, 140), 'known:', streams.has(url)); }
+    const me = view((streams.get(url) || {}).usher || '');
     if (!text.includes(AD)) {
-      if (inAd) { inAd = false; mode = ''; tell('end'); }
-      last = text;
+      if (me.inAd) { me.inAd = false; me.mode = ''; tell('end'); }
+      me.last = text;
+      if (!off && streams.has(url) && Date.now() > askAt) backup(streams.get(url));
       return answer(text);
     }
-    if (!inAd) { inAd = true; tell('ad'); }
+    if (!me.inAd) { me.inAd = true; tell('ad'); }
     const info = streams.get(url);
     if (!info) debug('unknown playlist', url.slice(0, 120), [...streams.keys()].map((k) => k.slice(0, 120)).join(' , '));
-    const clean = !off && info && await backup(info);
-    const now = clean ? 'swap' : 'cut';  // cut: no matching copy without ads - drop the ad clips
-    if (now !== mode) { mode = now; tell(now); debug(now); }
-    const before = last, list = clean || cut(text);
-    if (clean) last = clean;
+    const copy = !off && info && await backup(info);
+    const clean = copy && fill(text, copy, url, me);
+    const now = clean ? 'swap' : 'cut';  // cut: no copy without ads - drop the ad clips
+    if (now !== me.mode) { me.mode = now; tell(now); debug(now); }
+    const before = me.last, list = clean || cut(text, me);
+    if (clean) me.last = clean;
     // Nothing new to play: without a pause here the player asks again some 50 times a second.
     else if (list === before || !list.includes('#EXTINF')) {
       tell('wait');
@@ -185,6 +277,32 @@ _WORKER_JS = r"""
     return answer(list);
   };
 })
+"""
+
+# The page's fetch, wrapped: asks for the stream without saying which device is watching.
+# Twitch books a break on the device, and then every copy of the stream here got the ad, the spare
+# too. Measured on live channels, 2026-12-18: the spare stayed clean in 6 of 6 breaks that began
+# while watching without the id, in 2 of about 12 with it. Everything else goes out untouched.
+_FETCH_JS = r"""
+((realFetch) => new Proxy(realFetch, {
+  apply(target, self, args) {
+    const plain = () => Reflect.apply(target, self, args);
+    let bare;
+    try {
+      const [input, init] = args;
+      if (!init || typeof init.body !== 'string' || !init.body.includes('PlaybackAccessToken')
+          || new URL(String((input && input.url) || input)).hostname !== 'gql.twitch.tv') return plain();
+      const headers = new Headers(init.headers);
+      for (const name of ['device-id', 'x-device-id']) headers.delete(name);
+      bare = [input, {...init, headers}];
+    } catch (e) { return plain(); }
+    return Reflect.apply(target, self, bare).then(async (r) => {
+      // Refused without the id: ask again the way Twitch's page meant to. Better an ad than no stream.
+      if (r.ok && (await r.clone().text()).includes('"signature"')) return r;
+      return plain();
+    });
+  },
+}))
 """
 
 _PAGE_JS = r"""
@@ -288,6 +406,9 @@ _PAGE_JS = r"""
   // a wrapper of its own on top of the fingerprinting one is what Twitch's sign-in check caught.
   const disguise = %(disguise)s;
   disguise(LiteWorker, RealWorker);
+  const pageFetch = window.fetch, liteFetch = %(fetch)s(pageFetch);
+  disguise(liteFetch, pageFetch);
+  Object.defineProperty(window, 'fetch', {...Object.getOwnPropertyDescriptor(window, 'fetch'), value: liteFetch});
   Object.defineProperty(window, 'Worker', {...Object.getOwnPropertyDescriptor(window, 'Worker'), value: LiteWorker});
 })();
 """
@@ -296,7 +417,8 @@ _PAGE_JS = r"""
 def page_js(debug: bool = False) -> str:
     """debug: the worker reports each step of an ad break (scratch tests read them from tab.twitch_log)."""
     return _PAGE_JS % {'worker': json.dumps(_WORKER_JS), 'client': json.dumps(CLIENT_ID),
-                       'debug': 'true' if debug else 'false', 'disguise': privacy.disguise_js()}
+                       'debug': 'true' if debug else 'false', 'disguise': privacy.disguise_js(),
+                       'fetch': _FETCH_JS.strip()}
 
 
 TWITCH_JS = page_js()

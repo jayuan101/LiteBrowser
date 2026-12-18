@@ -38,7 +38,9 @@ from .webview2 import (
 )
 
 APP_NAME = 'Lite'
-APP_VERSION = '0.2.22'
+APP_VERSION = '0.2.23'
+LOCKED_NOTE = ('Windows lost the key it was locked with. Sign in to the site once and Lite saves it again, '
+               'or import it from another browser.')
 
 SEARCH_ENGINES = {  # id -> (name, query URL); Brave is the default, the rest are one click away in Settings
     'brave': ('Brave', 'https://search.brave.com/search?q='),
@@ -948,7 +950,9 @@ class App:
         try:
             WinForms.Clipboard.SetText(self.passwords.reveal(url, user) if password else user)
         except Exception:
-            pass
+            if password:
+                self.import_note = 'That password could not be copied. ' + LOCKED_NOTE
+                self.show_library('passwords')
 
     def show_settings(self, focus: str = ''):
         """focus: a section to scroll to, e.g. 'extensions'."""
@@ -980,10 +984,8 @@ class App:
         host = autofill.site_host(login['origin'])
         if not host or host in self.settings.get('password_never', []):
             return
-        try:
-            status = self.passwords.status(login['origin'], login['user'], login['pw'])
-        except OSError:
-            return
+        login = dict(login, user=self.passwords.user_for(login['origin'], login['user'], login['pw']))
+        status = self.passwords.status(login['origin'], login['user'], login['pw'])
         if status == 'same':
             return
         tab.save_pending = dict(login, update=status == 'changed', at=time.time())
@@ -994,7 +996,8 @@ class App:
     @staticmethod
     def _save_data(tab: Tab) -> dict:
         offer = tab.save_pending
-        return {'host': autofill.site_host(offer['origin']), 'user': offer['user'], 'update': offer['update']}
+        return {'host': autofill.site_host(offer['origin']), 'user': offer['user'], 'update': offer['update'],
+                'error': offer.get('error', '')}
 
     def show_key(self, anchor=None):
         """The key button: the offer to save what you signed in with, else the site's logins to fill."""
@@ -1004,7 +1007,8 @@ class App:
         if tab.save_offer():
             self.popup.show('savepw', self._save_data(tab), anchor or self._anchor())
         else:
-            users = [r['user'] for r in self.passwords.logins_for(tab.url)]
+            users = [{'user': r['user'], 'locked': self.passwords.locked(r['url'], r['user'])}
+                     for r in self.passwords.logins_for(tab.url)]
             self.popup.show('logins', {'host': autofill.site_host(tab.url), 'users': users}, anchor or self._anchor())
 
     def _answer_save(self, act: str):
@@ -1013,17 +1017,20 @@ class App:
         self.popup.hide()
         if not offer or act not in ('save', 'never'):
             return
-        tab.save_pending = None
         if act == 'save':
             try:
                 self.passwords.remember(offer['origin'], offer['user'], offer['pw'])
-            except OSError:
+            except OSError as exc:  # keep the offer, and say so: you would think it was saved
                 traceback.print_exc()
+                offer['error'] = str(exc)
+                self.popup.show('savepw', self._save_data(tab), self._anchor())
+                return
         else:
             never = list(self.settings.get('password_never', []))
             host = autofill.site_host(offer['origin'])
             if host not in never:
                 self.settings.set('password_never', never + [host])
+        tab.save_pending = None
         self.refresh_chrome(tab)
 
     def fill_login(self, user: str):
@@ -1039,9 +1046,9 @@ class App:
         row = next((r for r in self.passwords.logins_for(page) if r['user'] == user), None)
         try:
             password = self.passwords.reveal(row['url'], row['user']) if row else ''
-        except OSError:
-            return
-        if password:
+        except (OSError, ValueError):
+            password = ''  # locked: the username still goes in, and Lite offers to save what you type
+        if row:
             core.ExecuteScriptAsync(autofill.fill_js(page, row['user'], password))
         tab.webview.Focus()
 

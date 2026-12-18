@@ -30,6 +30,15 @@ path = os.path.join(tmp, 'passwords.json')
 patcher = mock.patch('browser.passwords._protect', lambda text: text)
 patcher.start()
 
+
+def fake_open(secret):
+    if secret.startswith('LOCKED'):
+        raise OSError('locked')
+    return secret
+
+
+mock.patch('browser.passwords._unprotect', fake_open).start()
+
 # ---- the vault -------------------------------------------------------------
 pw = Passwords(path)
 check('empty vault has no hosts', pw.hosts() == set())
@@ -54,6 +63,43 @@ check('hosts() survives restart too', pw2.hosts() == {'twitch.tv', 'vault.bitwar
 # ---- site matching for autofill --------------------------------------------
 check('same host matches', matches('https://www.twitch.tv/login', 'https://www.twitch.tv/'))
 check('a stranger does not match', not matches('https://www.twitch.tv/', 'https://evil.example/'))
+
+# ---- logins Windows can no longer open --------------------------------------
+v = Passwords(os.path.join(tmp, 'locked.json'))
+S = 'https://shop.example/'
+v.add(S, 'ann', 'LOCKED1')
+v.add('https://www.shop.example/', 'ann', 'good')
+v.add('https://mail.example/', 'bob', 'LOCKED2')
+v.add('https://blank.example/', '', 'LOCKED3')
+v.add('https://blank2.example/', '', 'same-pw')
+check('the passwords page knows which are locked, and gets no secrets',
+      [r['locked'] for r in v.items()] == [True, False, True, True, False] and all('pw' not in r for r in v.items()))
+check('a site saved twice: the copy that opens is used', v.logins_for(S)[0]['url'] == 'https://www.shop.example/')
+check('locked() for the key panel', v.locked('https://mail.example/', 'bob') and not v.locked('https://www.shop.example/', 'ann')
+      and not v.locked('https://none.example/', 'x'))
+check('signing in again: an update is offered, and replaces the locked copy',
+      v.status('https://mail.example', 'bob', 'new') == 'changed' and v.remember('https://mail.example', 'bob', 'new')
+      and v.status('https://mail.example', 'bob', 'new') == 'same' and v.count() == 5)
+v.add('https://csv.example/', 'cy', 'LOCKED4')
+check('importing again replaces a locked copy, never a good one',
+      v.add('https://csv.example/', 'cy', 'back') and v.reveal('https://csv.example/', 'cy') == 'back'
+      and not v.add('https://csv.example/', 'cy', 'other') and v.reveal('https://csv.example/', 'cy') == 'back')
+for site, secret in (('blank', 'typed'), ('blank2', 'same-pw')):
+    n = v.count()
+    v.remember(f'https://{site}.example', 'dee', secret)
+    check(f'{site}: a login saved without a username gets it, no second row',
+          v.count() == n and [r['user'] for r in v.logins_for(f'https://{site}.example/')] == ['dee'])
+check('no username on the page: the only login of the site is meant', v.user_for('https://mail.example', '', 'x') == 'bob')
+v.remember('https://mail.example', 'eve', 'eves')
+check('... with two, the one with that password, else none',
+      v.user_for('https://mail.example', '', 'eves') == 'eve' and v.user_for('https://mail.example', '', 'x') == '')
+check('a username that was typed is kept', v.user_for('https://mail.example', 'zoe', 'eves') == 'zoe')
+bad = os.path.join(tmp, 'cut.json')
+with open(bad, 'w') as f:
+    f.write('[{"url": "https://a.exa')
+v = Passwords(bad)
+v.add(S, 'ann', 'x')
+check('a damaged file is set aside, not wiped', open(bad + '.damaged').read().startswith('[{"url"') and Passwords(bad).count() == 1)
 
 print(f'\n{failures} failure(s)')
 sys.exit(1 if failures else 0)
