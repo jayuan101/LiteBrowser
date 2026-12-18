@@ -6,10 +6,11 @@ to block. TWITCH_JS runs in twitch.tv pages (with Shields up) and wraps the play
 worker. When a playlist has ad clips, the worker quietly fetches the same stream as
 Twitch's embedded or pop-out player sees it - which usually has no ads - and plays that
 until the break is over. The backup must match the stream being played (same height and
-frame rate), and if no copy without ads matches, the break plays as Twitch sent it: the
-video keeps going, with the ad. If the video element ever fails to decode while Lite is
-swapping, the page tells the worker to stop swapping, so the rest of the visit plays the
-ads instead of erroring (Twitch's Error #3000 / #4000).
+frame rate). If no copy without ads matches (most pre-rolls now), Lite cuts the ad clips
+out of the playlist: the player gets no new video, waits out the break (blank before a
+stream, its last frame in the middle of one), then carries on with the stream - no ad, and no rendition switch for the decoder to
+choke on. If the video element ever fails to decode while Lite is swapping, the page tells
+the worker to stop swapping (Twitch's Error #3000 / #4000); from then on breaks are cut.
 
 The wrapped Worker is a Proxy of the real one, so to the page it still reads as native
 code: Twitch's bot check at sign-in must not see a tampered browser. It shares one toString
@@ -29,7 +30,7 @@ _WORKER_JS = r"""
   const TYPES = ['embed', 'popout', 'autoplay'];  // players that often get the stream without ads
   const streams = new Map();  // media playlist URL -> {channel, usher, height, fps}
   const backups = new Map();  // channel|type -> {at, variants}
-  let inAd = false, mode = '', off = false;  // off: the page saw a video error - play ads as sent
+  let inAd = false, mode = '', off = false;  // off: the page saw a video error - cut, never swap
   let bc = null;
   try {
     bc = new BroadcastChannel(cfg.channel);
@@ -52,8 +53,50 @@ _WORKER_JS = r"""
     return out;
   };
   // Only the same rendition: a different height or frame rate mid-stream is what the
-  // decoder could not take (Error #3000 / #4000), and an ad is better than a broken video.
+  // decoder could not take (Error #3000 / #4000), and a cut break is better than a broken video.
   const pick = (list, info) => list.find((v) => v.height === info.height && v.fps === info.fps) || null;
+
+  // No copy without ads: take the ad clips out. Stream clips are titled "live" (#EXTINF:2.000,live),
+  // ad clips are not. Three things keep the player alive through a break in the middle of a stream:
+  // - a list with no clips at all makes a playing player stop asking for good, so while only ads
+  //   are on offer it gets the last list it had again (as if the stream were late);
+  // - it starts again only once READY clips are there: with a single one it ran dry and froze;
+  // - clips are numbered from #EXT-X-MEDIA-SEQUENCE, so dropping the first ones moves that number on.
+  const READY = 3;
+  let last = '';  // the last playlist with stream clips this player was given
+  const cut = (text) => {
+    const head = [], clips = [];
+    let tags = [], map = '';
+    for (const raw of text.split('\n')) {
+      const l = raw.trim();
+      if (!l || l.startsWith('#EXT-X-TWITCH-PREFETCH') || (l.startsWith('#EXT-X-DATERANGE') && l.includes(AD))) continue;
+      if (l.startsWith('#EXT-X-MAP')) map = l;
+      else if (/^#(EXTINF|EXT-X-(PROGRAM-DATE-TIME|BYTERANGE|KEY|GAP|DISCONTINUITY$))/.test(l)) tags.push(l);
+      else if (l.startsWith('#')) head.push(l);
+      else { clips.push({live: tags.some((t) => /^#EXTINF.*,live$/.test(t)), tags, map, url: l}); tags = []; }
+    }
+    const lastAd = clips.map((c) => c.live).lastIndexOf(false), firstAd = clips.findIndex((c) => !c.live);
+    let from = lastAd + 1;  // the stream is back: go on from there
+    let keep = clips.slice(from);
+    if (from && keep.length < READY) keep = [];
+    if (!keep.length && firstAd > 0) { from = 0; keep = clips.slice(0, firstAd); }  // the break is just starting
+    if (!keep.length && last) return last;
+    const gone = keep.length ? clips.slice(0, from) : [];
+    const breaks = gone.reduce((n, c) => n + c.tags.filter((t) => t === '#EXT-X-DISCONTINUITY').length, 0);
+    const out = head.map((l) => l.replace(/^(#EXT-X-MEDIA-SEQUENCE:)(\d+)/, (m, t, n) => t + (Number(n) + gone.length))
+      .replace(/^(#EXT-X-DISCONTINUITY-SEQUENCE:)(\d+)/, (m, t, n) => t + (Number(n) + breaks)));
+    if (gone.length && !keep[0].tags.includes('#EXT-X-DISCONTINUITY')) keep[0].tags.unshift('#EXT-X-DISCONTINUITY');
+    map = '';
+    for (const c of keep) {  // the MAP goes after the DISCONTINUITY, as Twitch sends it: before it, the video froze
+      const start = c.tags.filter((t) => t === '#EXT-X-DISCONTINUITY');
+      out.push(...start);
+      if (c.map !== map || (start.length && c.map)) { map = c.map; out.push(map); }
+      out.push(...c.tags.filter((t) => t !== '#EXT-X-DISCONTINUITY'), c.url);
+    }
+    const list = out.join('\n') + '\n';
+    if (keep.length) last = list;
+    return list;
+  };
 
   const token = async (channel, type) => {
     // No Device-ID: a pre-roll belongs to the device that is watching, and the backup is nobody's.
@@ -113,6 +156,7 @@ _WORKER_JS = r"""
     const answer = (body) => new Response(body, {status: response.status, statusText: response.statusText, headers});
     const master = url.match(/usher\.ttvnw\.net\/api\/(?:v\d+\/)?channel\/hls\/([^/?]+)\.m3u8/);
     if (master) {
+      last = '';
       for (const v of variants(text, url)) {
         streams.set(v.url, {channel: decodeURIComponent(master[1]).toLowerCase(), usher: url, height: v.height, fps: v.fps});
       }
@@ -122,15 +166,20 @@ _WORKER_JS = r"""
     if (cfg.debug && !self.__liteSeen) { self.__liteSeen = true; debug('media', url.slice(0, 140), 'known:', streams.has(url)); }
     if (!text.includes(AD)) {
       if (inAd) { inAd = false; mode = ''; tell('end'); }
+      last = text;
       return answer(text);
     }
     if (!inAd) { inAd = true; tell('ad'); }
     const info = streams.get(url);
     if (!info) debug('unknown playlist', url.slice(0, 120), [...streams.keys()].map((k) => k.slice(0, 120)).join(' , '));
     const clean = !off && info && await backup(info);
-    const now = clean ? 'swap' : 'ads';  // ads: no matching copy without them - the break plays as sent
-    if (now !== mode) { mode = now; tell(now); }
-    return answer(clean || text);
+    const now = clean ? 'swap' : 'cut';  // cut: no matching copy without ads - drop the ad clips
+    if (now !== mode) { mode = now; tell(now); debug(now); }
+    const before = last, list = clean || cut(text);
+    if (clean) last = clean;
+    // Nothing new to play: without a pause here the player asks again some 50 times a second.
+    else if (list === before || !list.includes('#EXTINF')) await new Promise((r) => setTimeout(r, 1000));
+    return answer(list);
   };
 })
 """
@@ -149,12 +198,12 @@ _PAGE_JS = r"""
     page.onmessage = (e) => {
       if (e.data === 'ad') post({lite: 'twitchad'});
       else if (e.data === 'swap') swapping = true;
-      else if (e.data === 'ads' || e.data === 'end') { if (swapping) lastSwap = Date.now(); swapping = false; }
+      else if (e.data === 'cut' || e.data === 'end') { if (swapping) lastSwap = Date.now(); swapping = false; }
       else if (e.data && e.data.debug) post({lite: 'twitchad', debug: String(e.data.debug).slice(0, 600)});
     };
   } catch (e) {}
   // A <video> that fails to decode or rejects its source (Twitch's Error #3000 / #4000) while
-  // Lite swaps or just after: stop swapping for this page, so later breaks show the ad instead.
+  // Lite swaps or just after: stop swapping for this page, so later breaks are cut instead.
   try {
     document.addEventListener('error', (e) => {
       const v = e.target;
